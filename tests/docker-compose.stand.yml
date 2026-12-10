@@ -31,7 +31,7 @@ services:
       - db_data:/var/lib/mysql
 
   wp:
-    image: wordpress:php8.3-apache
+    image: ${MT_WP_IMAGE:-wordpress:php8.3-apache}
     restart: unless-stopped
     depends_on:
       db:
@@ -59,7 +59,7 @@ services:
       - ./mu-plugin/stand-mailer.php:/var/www/html/wp-content/mu-plugins/stand-mailer.php:ro
 
   wpcli:
-    image: wordpress:cli-php8.3
+    image: ${MT_CLI_IMAGE:-wordpress:cli-php8.3}
     depends_on:
       wp:
         condition: service_started

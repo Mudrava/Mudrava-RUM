@@ -2,8 +2,8 @@
 Contributors: mudrava
 Tags: monitoring, performance, rum, lcp, ttfb
 Requires at least: 6.2
-Tested up to: 7.1
-Stable tag: 1.1.0
+Tested up to: 7.2
+Stable tag: 1.1.1
 Requires PHP: 7.4
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -109,6 +109,9 @@ Collected data is automatically purged based on your configured retention settin
 Reports and alerts go to one configured address. If that recipient uses the unsubscribe link, the plugin stores only that address and the time of the opt-out, so it stops receiving emails. That entry is not linked to any user account or to any collected performance data, and it is removed when the recipient is re-subscribed or when the plugin is deleted.
 
 == Changelog ==
+
+= 1.1.1 =
+* Tested: verified full compatibility with WordPress 7.2. The five integration suites pass on a live 7.2 site with a clean debug log. No functional changes.
 
 = 1.1.0 =
 * Added: unsubscribe link in every email. Reports and alerts now end with a signed link and carry the List-Unsubscribe and List-Unsubscribe-Post headers (RFC 8058), so a recipient can stop the emails from the message itself, without any login, including one-click unsubscribe in mail clients that support it.
