@@ -21,15 +21,16 @@
 	}
 
 	function fmt(v) {
+		if (null == v || '' === v) {
+			return t('noData', '\u2014');
+		}
 		var n = Number(v);
-		return isFinite(n) ? n.toFixed(2) : '—';
+		return isFinite(n) ? n.toFixed(2) : t('noData', '\u2014');
 	}
 
 	function fmtSeconds(v) {
-		if (null == v || '' === v) {
-			return t('noData', '—');
-		}
-		return fmt(v) + 's';
+		var formatted = fmt(v);
+		return formatted === t('noData', '\u2014') ? formatted : formatted + 's';
 	}
 
 	function fmtDateTime(s) {
@@ -185,7 +186,7 @@
 		var reportBtn = document.getElementById('mdvrm-report-open');
 		var toolbar = document.querySelector('.mdvrm-toolbar');
 
-		if (!periodSel || !tbody || !kpis || !pager) {
+		if (!periodSel || !tbody || !kpis || !pager || !applyBtn || !clearBtn || !perSel) {
 			return;
 		}
 
@@ -220,7 +221,6 @@
 		periodSel.value = state.days;
 
 		if (periodSel.options.length) {
-			periodSel.options[0].textContent = t('today', 'Today');
 			periodSel.options[1].textContent = t('last7days', 'Last 7 days');
 			periodSel.options[2].textContent = t('last30days', 'Last 30 days');
 		}
@@ -268,6 +268,7 @@
 		function metricTd(value, key, showStatus) {
 			var g = grade(value, GRADES[key][0], GRADES[key][1]);
 			var td = el('td', 'mdvrm-val--' + g, fmtSeconds(value));
+			td.dataset.metric = key;
 			if (showStatus) {
 				td.appendChild(el('span', 'mdvrm-status-cell mdvrm-status-cell--' + g, ' · ' + STATUS_LABELS[g]));
 			}
@@ -340,8 +341,8 @@
 				var sessTd = el('td', 'mdvrm-td-session');
 				var sessSpan;
 				if (row.session_id) {
-					sessSpan = el('a', null, String(row.session_id).slice(0, 8) + '…');
-					sessSpan.href = 'javascript:void(0)';
+					sessSpan = el('button', 'mdvrm-session-filter', String(row.session_id).slice(0, 8) + '…');
+					sessSpan.type = 'button';
 					sessSpan.title = row.session_id;
 					sessSpan.addEventListener('click', function () {
 						if (sessionInp) {
@@ -425,7 +426,16 @@
 					return;
 				}
 				th.dataset.mdvrmEnhanced = '1';
-				th.addEventListener('click', function () {
+
+				var button = el('button', 'mdvrm-sort-button');
+				button.type = 'button';
+				Array.prototype.slice.call(th.childNodes).forEach(function (node) {
+					if (node !== indicator) {
+						button.appendChild(node);
+					}
+				});
+				th.insertBefore(button, indicator);
+				button.addEventListener('click', function () {
 					if (state.orderBy === key) {
 						state.order = state.order === 'desc' ? 'asc' : 'desc';
 					} else {
@@ -448,7 +458,16 @@
 				if (id !== seq.logs) {
 					return;
 				}
-				state.total = res.total;
+				if (!res || !Array.isArray(res.data) || !isFinite(Number(res.total))) {
+					throw new Error('Invalid logs response');
+				}
+				state.total = Number(res.total);
+				var pages = Math.max(1, Math.ceil(state.total / state.perPage));
+				if (state.page > pages) {
+					state.page = pages;
+					loadLogs();
+					return;
+				}
 				renderRows(res.data);
 				renderPager();
 				setStatus(t('updated', 'Updated') + ' ' + new Date().toLocaleTimeString());
@@ -463,9 +482,16 @@
 			var id = ++seq.stats;
 			api(cfg.statsUrl, filters()).then(function (stats) {
 				if (id === seq.stats) {
+					if (!stats || typeof stats.count === 'undefined') {
+						throw new Error('Invalid stats response');
+					}
 					renderKpis(stats);
 				}
-			}).catch(function () { /* status handled by loadLogs */ });
+			}).catch(function () {
+				if (id === seq.stats) {
+					setStatus(t('error', 'Failed to load data.'));
+				}
+			});
 		}
 
 		function loadAll() {
@@ -570,34 +596,82 @@
 
 		function csvCell(v) {
 			var s = v === null || typeof v === 'undefined' ? '' : String(v);
-			if (/^[=+\-@\t\r]/.test(s)) {
+			if (/^\s*[=+\-@]/.test(s) || /^[\t\r]/.test(s)) {
 				s = "'" + s;
 			}
 			return '"' + s.replace(/"/g, '""') + '"';
 		}
 
+		function downloadCsv(rows) {
+			var head = ['event_time', 'url', 'ttfb', 'lcp', 'server_time', 'total_load', 'memory_peak', 'device', 'net', 'country', 'session_id'];
+			var lines = [head.join(',')];
+			rows.forEach(function (r) {
+				lines.push(head.map(function (k) { return csvCell(r[k]); }).join(','));
+			});
+			var blob = new Blob(['\ufeff' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' });
+			var url = URL.createObjectURL(blob);
+			var a = document.createElement('a');
+			a.href = url;
+			a.download = 'mudrava-rum-' + new Date().toISOString().slice(0, 10) + '.csv';
+			document.body.appendChild(a);
+			a.click();
+			a.remove();
+			setTimeout(function () {
+				URL.revokeObjectURL(url);
+			}, 2000);
+		}
+
 		if (exportBtn) {
 			exportBtn.addEventListener('click', function () {
-				if (!lastRows.length) {
-					setStatus(t('empty', 'No entries yet.'));
+				if (exportBtn.disabled) {
 					return;
 				}
-				var head = ['event_time', 'url', 'ttfb', 'lcp', 'server_time', 'total_load', 'memory_peak', 'device', 'net', 'country', 'session_id'];
-				var lines = [head.join(',')];
-				lastRows.forEach(function (r) {
-					lines.push(head.map(function (k) { return csvCell(r[k]); }).join(','));
-				});
-				var blob = new Blob(['\ufeff' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' });
-				var url = URL.createObjectURL(blob);
-				var a = document.createElement('a');
-				a.href = url;
-				a.download = 'mudrava-rum-' + new Date().toISOString().slice(0, 10) + '.csv';
-				document.body.appendChild(a);
-				a.click();
-				a.remove();
-				setTimeout(function () {
-					URL.revokeObjectURL(url);
-				}, 2000);
+				var exportFilters = filters();
+				var rows = [];
+				var page = 1;
+				exportBtn.disabled = true;
+				setStatus(t('loading', 'Loading…'));
+
+				function finish() {
+					exportBtn.disabled = false;
+				}
+
+				function nextPage() {
+					var p = {};
+					Object.keys(exportFilters).forEach(function (key) {
+						p[key] = exportFilters[key];
+					});
+					p.page = page;
+					p.per_page = 200;
+					api(cfg.restUrl, p).then(function (res) {
+						if (!res || !Array.isArray(res.data) || !isFinite(Number(res.total))) {
+							throw new Error('Invalid export response');
+						}
+						var total = Number(res.total);
+						rows = rows.concat(res.data);
+						if (!res.data.length && rows.length < total) {
+							throw new Error('Incomplete export');
+						}
+						if (rows.length < total && res.data.length) {
+							page++;
+							nextPage();
+							return;
+						}
+						if (!rows.length) {
+							setStatus(t('empty', 'No entries yet.'));
+							finish();
+							return;
+						}
+						downloadCsv(rows);
+						setStatus(t('updated', 'Updated'));
+						finish();
+					}).catch(function () {
+						setStatus(t('error', 'Failed to load data.'));
+						finish();
+					});
+				}
+
+				nextPage();
 			});
 		}
 
@@ -606,7 +680,7 @@
 			if (!trend || !trend.length) {
 				return wrap;
 			}
-			var W = Math.min(560, (window.innerWidth || 800) - 130);
+			var W = Math.max(240, Math.min(560, (window.innerWidth || 800) - 130));
 			var H = 90;
 			var keyT = 'ttfb' === key ? t('avgTtfb', 'Avg TTFB') : 'lcp' === key ? t('p75Lcp', 'P75 LCP') : t('avgLoad', 'Avg Total Load');
 			var name = label || keyT;
@@ -621,7 +695,7 @@
 			if (max <= 0) {
 				max = 1;
 			}
-			var bw = Math.max(4, Math.min(28, (W - trend.length * 2) / trend.length));
+			var bw = Math.max(1, Math.min(28, (W - trend.length * 2) / trend.length));
 			trend.forEach(function (r, i) {
 				var raw = r[key];
 				var v = null == raw || '' === raw ? null : Number(raw);
@@ -640,6 +714,29 @@
 			legend.appendChild(el('span', null, firstDate));
 			legend.appendChild(el('span', null, lastDate));
 			wrap.appendChild(legend);
+
+			var table = el('table', 'screen-reader-text');
+			var caption = el('caption', null, name);
+			table.appendChild(caption);
+			var thead = document.createElement('thead');
+			var headRow = document.createElement('tr');
+			[t('columnTime', 'Time'), name, t('items', 'events')].forEach(function (label) {
+				var th = el('th', null, label);
+				th.scope = 'col';
+				headRow.appendChild(th);
+			});
+			thead.appendChild(headRow);
+			table.appendChild(thead);
+			var tbody = document.createElement('tbody');
+			trend.forEach(function (r) {
+				var row = document.createElement('tr');
+				row.appendChild(el('td', null, r.date || r.day || ''));
+				row.appendChild(el('td', null, fmtSeconds(r[key])));
+				row.appendChild(el('td', null, r.count));
+				tbody.appendChild(row);
+			});
+			table.appendChild(tbody);
+			wrap.appendChild(table);
 			return wrap;
 		}
 
@@ -664,6 +761,13 @@
 				tr.appendChild(el('td', null, String(r.count)));
 				tb.appendChild(tr);
 			});
+			if (!rows || !rows.length) {
+				var emptyRow = document.createElement('tr');
+				var emptyCell = el('td', null, t('empty', 'No entries yet.'));
+				emptyCell.colSpan = 3;
+				emptyRow.appendChild(emptyCell);
+				tb.appendChild(emptyRow);
+			}
 			tbl.appendChild(tb);
 			wrap.appendChild(tbl);
 			return wrap;
@@ -673,6 +777,7 @@
 			if (document.getElementById('mdvrm-report-modal')) {
 				return;
 			}
+			var previousFocus = document.activeElement;
 			var overlay = el('div', 'mdvrm-modal-overlay');
 			overlay.id = 'mdvrm-report-modal';
 			var panel = el('div', 'mdvrm-modal-panel');
@@ -685,21 +790,51 @@
 			closeBtn.type = 'button';
 			closeBtn.setAttribute('aria-label', t('close', 'Close'));
 			panel.appendChild(closeBtn);
-			panel.appendChild(el('h2', 'mdvrm-modal-title', t('reportTitle', 'Performance Report')));
+			var title = el('h2', 'mdvrm-modal-title', t('reportTitle', 'Performance Report'));
+			title.id = 'mdvrm-report-title';
+			panel.appendChild(title);
+			panel.setAttribute('aria-labelledby', title.id);
 			var subtitle = el('p', 'mdvrm-modal-sub', t('loading', 'Loading…'));
+			subtitle.setAttribute('aria-live', 'polite');
 			panel.appendChild(subtitle);
 			var body = el('div', 'mdvrm-modal-body');
 			panel.appendChild(body);
 
-			var escHandler = function (e) {
+			var keyHandler = function (e) {
 				if (e.key === 'Escape') {
+					e.preventDefault();
 					close();
+					return;
+				}
+				if (e.key !== 'Tab') {
+					return;
+				}
+				var focusable = panel.querySelectorAll('button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])');
+				if (!focusable.length) {
+					e.preventDefault();
+					return;
+				}
+				var first = focusable[0];
+				var last = focusable[focusable.length - 1];
+				if (e.shiftKey && (document.activeElement === first || !panel.contains(document.activeElement))) {
+					e.preventDefault();
+					last.focus();
+				} else if (!e.shiftKey && (document.activeElement === last || !panel.contains(document.activeElement))) {
+					e.preventDefault();
+					first.focus();
 				}
 			};
 			function close() {
+				if (!document.body.contains(overlay)) {
+					return;
+				}
 				overlay.remove();
-				document.removeEventListener('keydown', escHandler);
-				reportBtn.focus();
+				document.removeEventListener('keydown', keyHandler);
+				if (previousFocus && previousFocus !== document.body && typeof previousFocus.focus === 'function') {
+					previousFocus.focus();
+				} else if (reportBtn) {
+					reportBtn.focus();
+				}
 			}
 			closeBtn.addEventListener('click', close);
 			overlay.addEventListener('click', function (e) {
@@ -707,11 +842,14 @@
 					close();
 				}
 			});
-			document.addEventListener('keydown', escHandler);
+			document.addEventListener('keydown', keyHandler);
 			document.body.appendChild(overlay);
 			closeBtn.focus();
 
 			api(cfg.statsUrl, filters()).then(function (stats) {
+				if (!document.body.contains(overlay)) {
+					return;
+				}
 				subtitle.textContent = t('basedOn', 'Based on') + ' ' + stats.count + ' ' + t('items', 'events') + ' · ' + periodLabel();
 
 				var grid = el('div', 'mdvrm-kpis');
@@ -772,15 +910,19 @@
 							return { ok: r.ok, j: j };
 						});
 					}).then(function (res) {
+						sendBtn.disabled = false;
 						sendBtn.textContent = res.ok && res.j && res.j.status === 'sent'
 							? t('sentOk', 'Email sent successfully.')
 							: ( res.j && res.j.message ? res.j.message : t('sentFail', 'Could not send email.') );
 					}).catch(function () {
+						sendBtn.disabled = false;
 						sendBtn.textContent = t('sentFail', 'Could not send email.');
 					});
 				});
 			}).catch(function () {
-				subtitle.textContent = t('error', 'Failed to load data.');
+				if (document.body.contains(overlay)) {
+					subtitle.textContent = t('error', 'Failed to load data.');
+				}
 			});
 		}
 

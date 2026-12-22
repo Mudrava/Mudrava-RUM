@@ -85,6 +85,8 @@ mdvrm_assert( 'admin tracked when not excluded', true === $plugin->should_track_
 $ctx = $plugin->get_server_context();
 mdvrm_assert( 'serverTime numeric and sane', is_numeric( $ctx['serverTime'] ) && $ctx['serverTime'] >= 0 && $ctx['serverTime'] < 60 );
 mdvrm_assert( 'memoryPeak positive int', $ctx['memoryPeak'] > 0 );
+mdvrm_settings( array( 'trust_cf' => 1 ) );
+$_SERVER['REMOTE_ADDR'] = '127.0.0.1';
 $_SERVER['HTTP_CF_IPCOUNTRY'] = 'us';
 $ctx = $plugin->get_server_context();
 mdvrm_assert( 'country normalized', 'US' === $ctx['country'] );
@@ -92,6 +94,7 @@ $_SERVER['HTTP_CF_IPCOUNTRY'] = "Zz';DROP";
 $ctx = $plugin->get_server_context();
 mdvrm_assert( 'bad country dropped', '' === $ctx['country'] );
 unset( $_SERVER['HTTP_CF_IPCOUNTRY'] );
+mdvrm_settings( array( 'trust_cf' => 0 ) );
 
 $_SERVER['REQUEST_URI'] = '/front/';
 $_SERVER['REMOTE_ADDR'] = '198.51.100.12';

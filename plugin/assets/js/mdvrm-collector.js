@@ -5,75 +5,143 @@
         return;
     }
 
-    const cfg = window.MDVRMCollectorSettings || {};
+    var cfg = window.MDVRMCollectorSettings || {};
     if (!cfg.restUrl || !cfg.nonce) {
         return;
     }
 
-    const sessionKey = cfg.sessionKey || 'mdvrm_session_id';
-    const sessionId = ensureSession();
+    var sessionKey = cfg.sessionKey || 'mdvrm_session_id';
+    var sessionId = ensureSession();
+    var lcpTime = null;
+    var sent = false;
+    var sending = false;
+    var loadTimer = null;
 
-    let lcpTime = null;
-    try {
-        const po = new PerformanceObserver((entryList) => {
-            const entries = entryList.getEntries();
-            const last = entries[entries.length - 1];
-            if (last) {
-                lcpTime = (last.renderTime || last.loadTime || last.startTime) / 1000;
-            }
-        });
-        po.observe({ type: 'largest-contentful-paint', buffered: true });
-    } catch (e) {
-        // LCP observer not supported; ignore.
+    if (typeof window.PerformanceObserver === 'function') {
+        try {
+            var observer = new window.PerformanceObserver(function (entryList) {
+                var entries = entryList.getEntries();
+                var last = entries[entries.length - 1];
+                if (last) {
+                    lcpTime = (last.renderTime || last.loadTime || last.startTime) / 1000;
+                }
+            });
+            observer.observe({ type: 'largest-contentful-paint', buffered: true });
+        } catch (e) {
+            lcpTime = null;
+        }
+    }
+
+    function validSession(value) {
+        return typeof value === 'string' && value.length > 0 && value.length <= 64 && /^[a-zA-Z0-9-]+$/.test(value);
     }
 
     function ensureSession() {
         try {
-            if (!sessionStorage.getItem(sessionKey)) {
-                const id = generateId();
-                sessionStorage.setItem(sessionKey, id);
+            var existing = sessionStorage.getItem(sessionKey);
+            if (validSession(existing)) {
+                return existing;
             }
-            return sessionStorage.getItem(sessionKey);
+            var id = generateId();
+            sessionStorage.setItem(sessionKey, id);
+            var stored = sessionStorage.getItem(sessionKey);
+            return validSession(stored) ? stored : id;
         } catch (e) {
             return generateId();
         }
     }
 
     function generateId() {
-        if (window.crypto && window.crypto.randomUUID) {
+        if (window.crypto && typeof window.crypto.randomUUID === 'function') {
             return window.crypto.randomUUID();
         }
-        if (window.crypto && window.crypto.getRandomValues) {
-            const bytes = new Uint8Array(16);
+        if (window.crypto && typeof window.crypto.getRandomValues === 'function') {
+            var bytes = new Uint8Array(16);
             window.crypto.getRandomValues(bytes);
             bytes[6] = (bytes[6] & 0x0f) | 0x40;
             bytes[8] = (bytes[8] & 0x3f) | 0x80;
-            const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+            var hex = '';
+            for (var i = 0; i < bytes.length; i++) {
+                hex += bytes[i].toString(16).padStart(2, '0');
+            }
             return 'mdvrm-' + hex + '-' + Date.now();
         }
-        const a = Math.floor(Math.random() * 1e9).toString(36);
-        const b = Math.floor(Math.random() * 1e9).toString(36);
-        const c = Math.floor(Math.random() * 1e9).toString(36);
+        var a = Math.floor(Math.random() * 1e9).toString(36);
+        var b = Math.floor(Math.random() * 1e9).toString(36);
+        var c = Math.floor(Math.random() * 1e9).toString(36);
         return 'mdvrm-' + a + b + c + '-' + Date.now();
     }
 
+    function seconds(value) {
+        value = Number(value);
+        return isFinite(value) && value > 0 ? value / 1000 : 0;
+    }
+
+    function navigationStart(entry) {
+        var start = 0;
+        if (typeof entry.navigationStart === 'number') {
+            start = entry.navigationStart;
+        } else if (typeof entry.startTime === 'number') {
+            start = entry.startTime;
+        } else if (typeof entry.fetchStart === 'number') {
+            start = entry.fetchStart;
+        }
+        start = Number(start);
+        return isFinite(start) && start >= 0 ? start : 0;
+    }
+
     function getNavigationTimings() {
-        const nav = performance.getEntriesByType('navigation')[0];
+        if (!window.performance) {
+            return { ttfb: 0, load: 0, documentDuration: 0 };
+        }
+
+        var nav = null;
+        if (typeof window.performance.getEntriesByType === 'function') {
+            try {
+                var entries = window.performance.getEntriesByType('navigation');
+                nav = entries && entries[0];
+            } catch (e) {
+                nav = null;
+            }
+        }
+
         if (nav) {
+            var start = navigationStart(nav);
             return {
-                ttfb: (nav.responseStart - nav.requestStart) / 1000,
-                load: (nav.loadEventEnd - nav.requestStart) / 1000,
+                ttfb: seconds(nav.responseStart - start),
+                load: seconds(nav.loadEventEnd - start),
+                documentDuration: seconds(nav.responseEnd - start)
             };
         }
-        const t = performance.timing;
-        return {
-            ttfb: (t.responseStart - t.requestStart) / 1000,
-            load: (t.loadEventEnd - t.requestStart) / 1000,
-        };
+
+        var timing = window.performance.timing;
+        if (timing) {
+            var legacyStart = Number(timing.navigationStart) || 0;
+            return {
+                ttfb: seconds(timing.responseStart - legacyStart),
+                load: seconds(timing.loadEventEnd - legacyStart),
+                documentDuration: seconds(timing.responseEnd - legacyStart)
+            };
+        }
+
+        return { ttfb: 0, load: 0, documentDuration: 0 };
+    }
+
+    function cleanPageUrl() {
+        try {
+            var parser = document.createElement('a');
+            parser.href = window.location.href;
+            if (parser.protocol && parser.host) {
+                return parser.protocol + '//' + parser.host + (parser.pathname || '/');
+            }
+        } catch (e) {
+            // Fall through to a conservative string cleanup.
+        }
+        return String(window.location.href || '').split('#')[0].split('?')[0];
     }
 
     function deviceType() {
-        const ua = navigator.userAgent;
+        var ua = window.navigator && window.navigator.userAgent ? window.navigator.userAgent : '';
         if (/Mobi|Android.*Mobile|iPhone|iPod/i.test(ua)) {
             return 'mobile';
         }
@@ -83,82 +151,109 @@
         return 'desktop';
     }
 
-    function connectionType() {
-        const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
-        return conn && conn.effectiveType ? conn.effectiveType : '';
+    function getConnection() {
+        var nav = window.navigator || {};
+        return nav.connection || nav.mozConnection || nav.webkitConnection || null;
     }
 
-    let sent = false;
+    function connectionType() {
+        var connection = getConnection();
+        return connection && connection.effectiveType ? connection.effectiveType : '';
+    }
+
+    function numberOrZero(value) {
+        value = Number(value);
+        return isFinite(value) && value > 0 ? value : 0;
+    }
 
     function sendPayload() {
-        if (sent) {
-            return;
-        }
-        if (navigator.connection && navigator.connection.saveData) {
+        if (sent || sending || !window.navigator) {
             return;
         }
 
-        const timings = getNavigationTimings();
-
-        // Skip if load event hasn't fired yet (timings incomplete).
-        if (timings.load <= 0) {
+        var connection = getConnection();
+        if (connection && connection.saveData) {
             return;
         }
 
-        // Detect stale server_time (Cached Page)
-        // If PHP reported generating time is longer than the entire document fetch time, 
-        // it means the HTML was served from cache with an old timestamp.
-        let serverTime = Number(cfg.server && cfg.server.time ? cfg.server.time : 0);
-        
-        // Get document fetch duration (responseEnd - requestStart)
-        const perf = window.performance && window.performance.getEntriesByType ? window.performance.getEntriesByType('navigation')[0] : null;
-        if (perf) {
-            const docDuration = (perf.responseEnd - perf.requestStart) / 1000; // in seconds
-            // If Server Time is significantly larger than Doc Duration, it's a cached artifact.
-            // We add a small 50ms buffer for timer mismatches.
-            if (serverTime > (docDuration + 0.05)) {
-                serverTime = 0; // Honest value: Server didn't run PHP for *this* request
-            }
+        var timings = getNavigationTimings();
+        if (!timings || timings.load <= 0) {
+            return;
         }
 
-        const payload = {
-            url: window.location.href,
+        var serverTime = numberOrZero(cfg.server && cfg.server.time);
+        if (serverTime > 0 && timings.documentDuration > 0 && serverTime > timings.documentDuration + 0.05) {
+            serverTime = 0;
+        }
+
+        var payload = {
+            url: cleanPageUrl(),
             server_time: serverTime,
-            ttfb: Number(timings.ttfb || 0),
-            lcp: Number(lcpTime || 0),
-            total_load: Number(timings.load || 0),
-            memory_peak: Number(cfg.server && cfg.server.memoryPeak ? cfg.server.memoryPeak : 0),
+            ttfb: numberOrZero(timings.ttfb),
+            lcp: numberOrZero(lcpTime),
+            total_load: numberOrZero(timings.load),
+            memory_peak: numberOrZero(cfg.server && cfg.server.memoryPeak),
             device: deviceType(),
             net: connectionType(),
             country: cfg.server && cfg.server.country ? cfg.server.country : '',
-            session_id: sessionId,
+            session_id: sessionId
         };
 
-        sent = true;
-
-        // Prefer fetch with keepalive + nonce header so the credential never
-        // appears in URLs or server access logs. sendBeacon stays only as a
-        // fallback for browsers without fetch.
+        sending = true;
         if (window.fetch) {
-            fetch(cfg.restUrl, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'X-MDVRM-Nonce': cfg.nonce
-                },
-                body: JSON.stringify(payload),
-                keepalive: true
-            }).catch(function () {});
-        } else if (window.navigator.sendBeacon) {
-            const body = Object.assign({}, payload, { mdvrm_token: cfg.nonce });
-            const blob = new Blob([JSON.stringify(body)], { type: 'application/json' });
-            window.navigator.sendBeacon(cfg.restUrl, blob);
+            var request;
+            try {
+                request = window.fetch(cfg.restUrl, {
+                    method: 'POST',
+                    credentials: 'same-origin',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'X-MDVRM-Nonce': cfg.nonce
+                    },
+                    body: JSON.stringify(payload),
+                    keepalive: true
+                });
+            } catch (e) {
+                sending = false;
+                return;
+            }
+
+            if (!request || typeof request.then !== 'function') {
+                sending = false;
+                return;
+            }
+
+            request.then(function (response) {
+                sending = false;
+                sent = !!(response && (response.ok || (response.status >= 200 && response.status < 300)));
+            }, function () {
+                sending = false;
+                sent = false;
+            });
+            return;
         }
+
+        if (typeof window.navigator.sendBeacon === 'function' && window.Blob) {
+            try {
+                var beaconPayload = {};
+                Object.keys(payload).forEach(function (key) {
+                    beaconPayload[key] = payload[key];
+                });
+                beaconPayload.mdvrm_token = cfg.nonce;
+                var blob = new window.Blob([JSON.stringify(beaconPayload)], { type: 'application/json' });
+                sent = window.navigator.sendBeacon(cfg.restUrl, blob) === true;
+            } catch (e) {
+                sent = false;
+            }
+        }
+        sending = false;
     }
 
-    // Primary trigger: after load + 3 s delay so LCP stabilizes.
     function onLoaded() {
-        setTimeout(sendPayload, 3000);
+        if (loadTimer !== null) {
+            return;
+        }
+        loadTimer = window.setTimeout(sendPayload, 3000);
     }
 
     if (document.readyState === 'complete') {
@@ -167,13 +262,10 @@
         window.addEventListener('load', onLoaded);
     }
 
-    // Backup: capture quick bounces (user leaves before load + 3 s).
     document.addEventListener('visibilitychange', function () {
         if (document.visibilityState === 'hidden') {
             sendPayload();
         }
     });
-
-    // Backup: pagehide is more reliable than visibilitychange in some browsers.
     window.addEventListener('pagehide', sendPayload);
 })();

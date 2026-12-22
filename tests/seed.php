@@ -21,9 +21,7 @@ $devices = array( 'desktop', 'mobile', 'tablet' );
 $nets    = array( '4g', '4g', '4g', '3g', '2g' );
 $roles   = array( '', '', 'subscriber' );
 
-wp_delete_user( $arg );
-
- $started = microtime( true );
+$started = microtime( true );
 for ( $i = 0; $i < $limit; $i++ ) {
 	$old     = ( $i % 15 === 0 );
 	$path    = $paths[ $i % count( $paths ) ];
@@ -62,5 +60,7 @@ if ( $first > 0 ) {
 	$wpdb->update( MDVRM_TABLE, array( 'lcp' => 99999 ), array( 'id' => $first ), array( '%f' ), array( '%d' ) );
 	$wpdb->update( MDVRM_TABLE, array( 'device' => 'hacker-tv' ), array( 'id' => $first ), array( '%s' ), array( '%d' ) );
 }
+
+MDVRM_DB::bump_stats_cache();
 
 WP_CLI::success( sprintf( 'seeded %d rows in %.1fs', $limit, microtime( true ) - $started ) );

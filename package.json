@@ -1,0 +1,14 @@
+{
+  "name": "mudrava-rum",
+  "private": true,
+  "description": "Build and test tooling for Mudrava RUM",
+  "scripts": {
+    "build:assets": "node tools/build-assets.js",
+    "check:assets": "node tools/build-assets.js --check",
+    "test:js": "node --test tests/js/*.test.js"
+  },
+  "devDependencies": {
+    "clean-css": "5.3.3",
+    "terser": "5.44.0"
+  }
+}

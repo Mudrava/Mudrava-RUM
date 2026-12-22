@@ -102,8 +102,9 @@ $exp_server = round( ( 0.2 + 0.6 + 0.1 + 0.1 + 4.1 + 4.0 + 9.1 + 9.0 ) / 8, 3 );
 mdvrm_assert( 'stats avg server time excludes zero and caps outliers', abs( $s['data']['avg_server'] - $exp_server ) < 0.002 );
 $exp_load = round( ( 3.0 + 5.0 + 1.5 + 2.0 + 9.9 + 9.8 + 3.2 + 3.1 ) / 8, 3 );
 mdvrm_assert( 'stats avg total load excludes zero and caps outliers', abs( $s['data']['avg_load'] - $exp_load ) < 0.002 );
-$exp_p75 = 9.7;
-mdvrm_assert( 'p75 lcp over valid rows', abs( $s['data']['p75_lcp'] - $exp_p75 ) < 0.001 );
+// Nearest rank for eight sorted values is the sixth value. The old floor offset selected the seventh value.
+$exp_p75 = 4.0;
+mdvrm_assert( 'p75 lcp uses nearest rank over valid rows', abs( $s['data']['p75_lcp'] - $exp_p75 ) < 0.001 );
 mdvrm_assert( 'slowest_lcp top is the slowest page', 'https://e.com/slowest-page/' === $s['data']['slowest_lcp'][0]['url'] );
 $slowest_ttfb = round( ( 1.34 + 1.33 ) / 2, 3 );
 mdvrm_assert( 'slowest_lcp includes avg_ttfb', abs( (float) $s['data']['slowest_lcp'][0]['avg_ttfb'] - $slowest_ttfb ) < 0.002 );

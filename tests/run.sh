@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Integration test runner. Usage: WP_CONTAINER=mdvrm-stand-wp-1 bash tests/run.sh
-set -u
+set -uo pipefail
 
 CONTAINER="${WP_CONTAINER:-mdvrm-stand-wp-1}"
 WP_PATH="${WP_PATH:-/var/www/html}"
@@ -21,9 +21,9 @@ for f in tests/[0-9]*.php; do
 	printf '=== %s ===\n' "$f"
 	out="$(docker exec -w "$WP_PATH" "$CONTAINER" wp eval-file "/var/www/dev/${f}" --allow-root 2>&1)"
 	rc=$?
-	fails="$(printf '%s\n' "$out" | grep -cE '^FAIL |MAILFAIL|Fatal error|Parse error')" || fails=0
+	fails="$(printf '%s\n' "$out" | grep -cE '^FAIL |MAILFAIL|Fatal error|Parse error|PHP (Warning|Deprecated|Notice)|Warning:|Deprecated:|Notice:')" || fails=0
 	[ -z "$fails" ] && fails=0
-	printf '%s\n' "$out" | grep -E "FAIL|Fatal|Warning|Deprecated" || true
+	printf '%s\n' "$out" | grep -E "FAIL|Fatal|Warning|Deprecated|Notice" || true
 	if [ $rc -eq 0 ] && [ "$fails" -eq 0 ]; then
 		printf 'SUITE PASS %s\n' "$f"
 	else
@@ -38,6 +38,9 @@ if [ $overall -eq 0 ]; then
 fi
 
 # Purge tests wipe the logs table; restore demo data so the admin UI stays usable.
-docker exec -w "$WP_PATH" "$CONTAINER" wp eval-file "/var/www/dev/tests/seed.php" --allow-root >/dev/null 2>&1 || true
+if ! docker exec -w "$WP_PATH" "$CONTAINER" wp eval-file "/var/www/dev/tests/seed.php" --allow-root >/dev/null 2>&1; then
+	echo "SEED FAIL tests/seed.php"
+	overall=1
+fi
 
 exit $overall

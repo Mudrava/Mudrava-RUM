@@ -30,3 +30,26 @@ jobs:
 
       - name: Run PHPCS
         run: composer lint
+
+  assets:
+    name: Assets and JavaScript
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Install JavaScript dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Check bundled assets
+        run: npm run check:assets
+
+      - name: Run JavaScript tests
+        run: npm run test:js

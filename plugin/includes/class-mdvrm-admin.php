@@ -95,23 +95,24 @@ class MDVRM_Admin {
 	 * @param string $hook Current admin page hook.
 	 */
 	public function enqueue_assets( string $hook ): void {
-		if ( false === strpos( $hook, 'mudrava-rum' ) ) {
+		if ( 'toplevel_page_mudrava-rum' !== $hook && 0 !== strpos( $hook, 'mudrava-rum' ) ) {
 			return;
 		}
 
-		$css = 'assets/admin/mdvrm-admin.min.css';
-		$js  = 'assets/admin/mdvrm-admin.min.js';
+		$debug = defined( 'WP_SCRIPT_DEBUG' ) && WP_SCRIPT_DEBUG;
+		$css   = $debug ? 'assets/admin/mdvrm-admin.css' : 'assets/admin/mdvrm-admin.min.css';
+		$js    = $debug ? 'assets/admin/mdvrm-admin.js' : 'assets/admin/mdvrm-admin.min.js';
 		if ( ! file_exists( MDVRM_PLUGIN_DIR . $css ) ) {
-			$css = 'assets/admin/mdvrm-admin.css';
+			$css = $debug ? 'assets/admin/mdvrm-admin.min.css' : 'assets/admin/mdvrm-admin.css';
 		}
 		if ( ! file_exists( MDVRM_PLUGIN_DIR . $js ) ) {
-			$js = 'assets/admin/mdvrm-admin.js';
+			$js = $debug ? 'assets/admin/mdvrm-admin.min.js' : 'assets/admin/mdvrm-admin.js';
 		}
 
 		wp_enqueue_style( 'mdvrm-admin-css', MDVRM_PLUGIN_URL . $css, array(), $this->asset_version( $css ) );
 		wp_enqueue_script( 'mdvrm-admin-js', MDVRM_PLUGIN_URL . $js, array(), $this->asset_version( $js ), true );
 
-		$is_live = ( 'toplevel_page_mudrava-rum' === $hook );
+		$is_live = in_array( $hook, array( 'toplevel_page_mudrava-rum', 'mudrava-rum_page_mudrava-rum' ), true );
 
 		wp_localize_script(
 			'mdvrm-admin-js',
@@ -343,7 +344,7 @@ class MDVRM_Admin {
 		}
 
 		$settings = $this->plugin->settings()->all();
-		$days     = 7;
+		$days     = 'weekly' === $settings['report_schedule'] ? 7 : 1;
 		$stats    = MDVRM_DB::get_stats( array( 'days' => $days ) );
 		$logs     = MDVRM_DB::query_logs(
 			array(
@@ -409,10 +410,10 @@ class MDVRM_Admin {
 				<label class="mdvrm-toolbar__field">
 					<span class="screen-reader-text"><?php esc_html_e( 'Time period', 'mudrava-rum' ); ?></span>
 					<select id="mdvrm-period" class="mdvrm-period-select">
-						<option value="1"><?php esc_html_e( 'Last 24 hours', 'mudrava-rum' ); ?></option>
-						<option value="7" selected><?php esc_html_e( 'Last 7 days', 'mudrava-rum' ); ?></option>
-						<option value="30"><?php esc_html_e( 'Last 30 days', 'mudrava-rum' ); ?></option>
-						<option value="0"><?php esc_html_e( 'All time', 'mudrava-rum' ); ?></option>
+						<option value="1"<?php selected( 1, $days ); ?>><?php esc_html_e( 'Last 24 hours', 'mudrava-rum' ); ?></option>
+						<option value="7"<?php selected( 7, $days ); ?>><?php esc_html_e( 'Last 7 days', 'mudrava-rum' ); ?></option>
+						<option value="30"<?php selected( 30, $days ); ?>><?php esc_html_e( 'Last 30 days', 'mudrava-rum' ); ?></option>
+						<option value="0"<?php selected( 0, $days ); ?>><?php esc_html_e( 'All time', 'mudrava-rum' ); ?></option>
 					</select>
 				</label>
 				<label class="mdvrm-toolbar__auto mdvrm-switch">
@@ -524,7 +525,7 @@ class MDVRM_Admin {
 		$recipient    = (string) $settings['alert_recipient'];
 		$unsubscribed = $this->plugin->unsubscribe()->is_opted_out( $recipient );
 
-		if ( filter_input( INPUT_GET, 'mdvrm_resubscribed' ) ) {
+		if ( '1' === (string) filter_input( INPUT_GET, 'mdvrm_resubscribed' ) && ! $unsubscribed ) {
 			$message = __( 'Reports are enabled again for this recipient.', 'mudrava-rum' );
 		}
 

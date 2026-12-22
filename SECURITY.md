@@ -60,7 +60,7 @@ Recipients stop reports and alerts through a signed link that needs no login.
 - All output is escaped via `esc_html()`, `esc_attr()`, `esc_url()`, `wp_json_encode()`
 - Admin JavaScript uses safe DOM methods (`createElement`, `textContent`) - no `innerHTML` with dynamic data
 - Oversized ingestion payloads are rejected before JSON decoding
-- Peer-address headers are honored only when the direct peer matches configured trusted proxies
+- Peer-address headers are honored only for local or configured trusted proxies. Country headers also require Cloudflare trust to be enabled.
 - Rate-limit counters use time-bucketed, HMAC-hashed identities rather than storing client addresses
 
 ### Data Retention

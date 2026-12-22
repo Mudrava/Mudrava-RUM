@@ -20,6 +20,16 @@ class MDVRM_Reports {
 	const CRON_HOOK = 'mdvrm_reports_cron';
 
 	/**
+	 * Option used to serialize alert delivery.
+	 */
+	const ALERT_LOCK_OPTION = 'mdvrm_alert_lock';
+
+	/**
+	 * Maximum lock age in seconds.
+	 */
+	const ALERT_LOCK_TTL = 60;
+
+	/**
 	 * Plugin reference.
 	 *
 	 * @var MDVRM_Plugin
@@ -218,10 +228,9 @@ class MDVRM_Reports {
 			return false;
 		}
 
-		$period    = $this->report_period_seconds();
-		$days      = max( 1, (int) ceil( $period / DAY_IN_SECONDS ) );
-		$last_sent = get_option( 'mdvrm_last_report_ts' );
-		$last_sent = $last_sent ? self::format_timestamp( (int) $last_sent ) : __( 'site start', 'mudrava-rum' );
+		$period       = $this->report_period_seconds();
+		$days         = max( 1, (int) ceil( $period / DAY_IN_SECONDS ) );
+		$period_start = self::format_timestamp( time() - $period );
 
 		$stats = MDVRM_DB::get_stats( array( 'days' => $days ) );
 
@@ -253,7 +262,7 @@ class MDVRM_Reports {
 		}
 
 		/* translators: %s: timestamp of last report. */
-		$body .= "\n" . sprintf( __( 'Period: since %s', 'mudrava-rum' ), $last_sent ) . "\n";
+		$body .= "\n" . sprintf( __( 'Period: since %s', 'mudrava-rum' ), $period_start ) . "\n";
 
 		/**
 		 * Filter the email report body before sending.
@@ -295,6 +304,61 @@ class MDVRM_Reports {
 	}
 
 	/**
+	 * Atomically update the consecutive slow request counter.
+	 *
+	 * @param bool $slow Whether the sample exceeded the threshold.
+	 * @return int Current streak.
+	 */
+	protected function update_streak( bool $slow ): int {
+		global $wpdb;
+
+		$value = $slow ? '1' : '0';
+		$flag  = $slow ? 1 : 0;
+		$sql   = 'INSERT INTO %i (option_name, option_value, autoload) VALUES (%s, %s, %s) ON DUPLICATE KEY UPDATE option_value = IF(%d = 1, option_value + 1, 0)';
+		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Table name and all values are prepared.
+		$prepared = $wpdb->prepare( $sql, $wpdb->options, 'mdvrm_ttfb_streak', $value, 'no', $flag );
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
+		$result = $wpdb->query( $prepared );
+		if ( false === $result ) {
+			$streak = (int) get_option( 'mdvrm_ttfb_streak', 0 );
+			$streak = $slow ? $streak + 1 : 0;
+			update_option( 'mdvrm_ttfb_streak', $streak, false );
+			return (int) get_option( 'mdvrm_ttfb_streak', $streak );
+		}
+
+		wp_cache_delete( 'mdvrm_ttfb_streak', 'options' );
+		wp_cache_delete( 'notoptions', 'options' );
+		return (int) get_option( 'mdvrm_ttfb_streak', 0 );
+	}
+
+	/**
+	 * Acquire a short lived alert delivery lock.
+	 *
+	 * @return bool Whether this request owns the lock.
+	 */
+	protected function acquire_alert_lock(): bool {
+		$now = time();
+		if ( add_option( self::ALERT_LOCK_OPTION, (string) $now, '', 'no' ) ) {
+			return true;
+		}
+
+		$locked = (int) get_option( self::ALERT_LOCK_OPTION, 0 );
+		if ( $locked && abs( $now - $locked ) < self::ALERT_LOCK_TTL ) {
+			return false;
+		}
+
+		delete_option( self::ALERT_LOCK_OPTION );
+		return add_option( self::ALERT_LOCK_OPTION, (string) $now, '', 'no' );
+	}
+
+	/**
+	 * Release the alert delivery lock.
+	 */
+	protected function release_alert_lock(): void {
+		delete_option( self::ALERT_LOCK_OPTION );
+	}
+
+	/**
 	 * Track a TTFB sample for consecutive-slow alerting.
 	 *
 	 * Called from the ingestion endpoint on every recorded pageview.
@@ -304,51 +368,58 @@ class MDVRM_Reports {
 	public function track_ttfb_sample( float $ttfb ): void {
 		$settings    = $this->plugin->settings()->all();
 		$threshold   = floatval( $settings['alert_ttfb_threshold'] );
-		$consecutive = absint( $settings['alert_consecutive'] );
-		$recipient   = $settings['alert_recipient'];
+		$consecutive = max( 1, absint( $settings['alert_consecutive'] ) );
+		$recipient   = (string) $settings['alert_recipient'];
 
-		if ( $threshold <= 0 || ! $recipient ) {
+		if ( $threshold <= 0 || '' === $recipient ) {
 			return;
 		}
 
-		$streak = get_option( 'mdvrm_ttfb_streak', 0 );
-		$streak = $ttfb > $threshold ? $streak + 1 : 0;
-		update_option( 'mdvrm_ttfb_streak', $streak, false );
-
-		if ( $streak < $consecutive ) {
+		$streak = $this->update_streak( $ttfb > $threshold );
+		if ( $streak < $consecutive || ! $this->acquire_alert_lock() ) {
 			return;
 		}
 
-		$cooldown = absint( $settings['alert_min_interval'] );
-		$last     = (int) get_option( 'mdvrm_last_alert_ts', 0 );
-		if ( time() - $last < $cooldown ) {
-			return;
+		try {
+			$current_streak = (int) get_option( 'mdvrm_ttfb_streak', 0 );
+			if ( $current_streak < $consecutive ) {
+				return;
+			}
+			$streak = $current_streak;
+
+			$cooldown = max( 300, absint( $settings['alert_min_interval'] ) );
+			$last     = (int) get_option( 'mdvrm_last_alert_ts', 0 );
+			if ( time() - $last < $cooldown ) {
+				return;
+			}
+
+			if ( $this->plugin->unsubscribe()->is_opted_out( $recipient ) ) {
+				return;
+			}
+
+			/* translators: 1: streak count, 2: threshold in seconds. */
+			$subject = sprintf( __( '[Mudrava RUM] TTFB alert: %1$d requests over %2$s', 'mudrava-rum' ), $streak, $threshold . 's' );
+
+			/**
+			 * Filter the TTFB alert email subject.
+			 *
+			 * @param string $subject   Email subject.
+			 * @param int    $streak    Consecutive slow-request count.
+			 * @param float  $threshold Alert threshold in seconds.
+			 */
+			$subject = apply_filters( 'mdvrm_alert_email_subject', $subject, $streak, $threshold );
+
+			/* translators: 1: streak count, 2: threshold in seconds, 3: site name. */
+			$alert_body = sprintf( __( '%1$d consecutive pageviews exceeded %2$s of server response time on %3$s.', 'mudrava-rum' ), $streak, $threshold . 's', get_bloginfo( 'name' ) );
+			$alert_body = $this->with_footer( $alert_body, $recipient );
+
+			$sent = wp_mail( $recipient, $subject, $alert_body, $this->mail_headers( $recipient ) );
+			if ( $sent ) {
+				update_option( 'mdvrm_last_alert_ts', time() );
+				update_option( 'mdvrm_ttfb_streak', 0 );
+			}
+		} finally {
+			$this->release_alert_lock();
 		}
-
-		// Checked last so a stopped recipient costs no extra query per pageview.
-		if ( $this->plugin->unsubscribe()->is_opted_out( $recipient ) ) {
-			return;
-		}
-
-		update_option( 'mdvrm_last_alert_ts', time() );
-		update_option( 'mdvrm_ttfb_streak', 0 );
-
-		/* translators: 1: streak count, 2: threshold in seconds. */
-		$subject = sprintf( __( '[Mudrava RUM] TTFB alert: %1$d requests over %2$s', 'mudrava-rum' ), $streak, $threshold . 's' );
-
-		/**
-		 * Filter the TTFB alert email subject.
-		 *
-		 * @param string $subject   Email subject.
-		 * @param int    $streak    Consecutive slow-request count.
-		 * @param float  $threshold Alert threshold in seconds.
-		 */
-		$subject = apply_filters( 'mdvrm_alert_email_subject', $subject, $streak, $threshold );
-
-		/* translators: 1: streak count, 2: threshold in seconds, 3: site name. */
-		$alert_body = sprintf( __( '%1$d consecutive pageviews exceeded %2$s of server response time on %3$s.', 'mudrava-rum' ), $streak, $threshold . 's', get_bloginfo( 'name' ) );
-		$alert_body = $this->with_footer( $alert_body, $recipient );
-
-		wp_mail( $recipient, $subject, $alert_body, $this->mail_headers( $recipient ) );
 	}
 }

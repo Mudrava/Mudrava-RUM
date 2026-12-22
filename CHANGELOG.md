@@ -4,6 +4,30 @@ All notable changes to Mudrava RUM will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.2.0], 22 December 2026
+
+### Added
+
+1. Multisite table isolation and network activation cleanup.
+2. Configurable opt out storage limits and Fetch Metadata preview protection.
+3. Accessible admin controls and synchronized minified assets.
+
+### Changed
+
+1. P75 LCP uses nearest-rank by default. The legacy-floor method remains available through `mdvrm_p75_percentile_method`.
+2. Cloudflare country headers require Cloudflare trust and a trusted direct peer.
+3. Opt out storage is unlimited by default. Set `mdvrm_optout_max` to a positive value to enable eviction.
+
+### Fixed
+
+1. Aggregate cache invalidation, large trend aggregation, FIFO retention, alert delivery failures, collector timing and delivery, CSV export, and REST input validation.
+
+### Verified
+
+1. 21 integration suites on WordPress 7.2 with PHP 8.3.
+2. Two-blog multisite uninstall and network activation.
+3. 16 JavaScript tests, asset synchronization, PHPCS, Composer audit, Plugin Check, and real browser flows.
+
 ## [1.1.1] - 2026-12-10
 
 ### Changed

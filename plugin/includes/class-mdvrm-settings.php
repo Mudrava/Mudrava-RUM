@@ -48,22 +48,53 @@ class MDVRM_Settings {
 	 * @return array
 	 */
 	public function all(): array {
-		$stored   = get_option( self::OPTION_KEY, array() );
+		$stored = get_option( self::OPTION_KEY, array() );
+		if ( ! is_array( $stored ) ) {
+			$stored = array();
+		}
 		$settings = wp_parse_args( $stored, $this->defaults );
 
-		if ( empty( $settings['alert_recipient'] ) ) {
+		$list_delimiters = array(
+			'excluded_roles' => '/,+/',
+			'blacklist'      => '/[\r\n]+/',
+			'trust_proxies'  => '/[\r\n,]+/',
+		);
+		foreach ( $list_delimiters as $key => $delimiter ) {
+			$value = $settings[ $key ];
+			if ( ! is_array( $value ) ) {
+				$value = is_string( $value ) ? preg_split( $delimiter, $value ) : array();
+			}
+			$value            = self::scalar_list( $value );
+			$value            = array_map( 'sanitize_text_field', $value );
+			$settings[ $key ] = array_values( array_unique( array_filter( $value ) ) );
+		}
+
+		$settings['limit']                = max( 1, (int) self::to_float( $settings['limit'], $this->defaults['limit'] ) );
+		$settings['retention_days']       = max( 1, (int) self::to_float( $settings['retention_days'], $this->defaults['retention_days'] ) );
+		$settings['sample_rate']          = (float) max( 0, min( 1, self::to_float( $settings['sample_rate'] ) ) );
+		$settings['trust_cf']             = self::to_bool( $settings['trust_cf'] ) ? 1 : 0;
+		$settings['trust_auth_header']    = self::to_bool( $settings['trust_auth_header'] ) ? 1 : 0;
+		$settings['alert_ttfb_threshold'] = max( 0, self::to_float( $settings['alert_ttfb_threshold'] ) );
+		$settings['alert_consecutive']    = max( 1, absint( self::to_float( $settings['alert_consecutive'], 1 ) ) );
+		$settings['alert_min_interval']   = max( 300, absint( self::to_float( $settings['alert_min_interval'], 300 ) ) );
+		if ( ! in_array( $settings['report_schedule'], array( 'daily', 'weekly' ), true ) ) {
+			$settings['report_schedule'] = 'daily';
+		}
+
+		$recipient         = $settings['alert_recipient'];
+		$recipient_invalid = ! is_scalar( $recipient ) || is_bool( $recipient );
+		if ( $recipient_invalid ) {
+			$settings['alert_recipient'] = '';
+		} elseif ( ! is_string( $recipient ) ) {
+			$settings['alert_recipient'] = (string) $recipient;
+		}
+		if ( empty( $settings['alert_recipient'] ) && ! $recipient_invalid ) {
 			$settings['alert_recipient'] = get_option( 'admin_email' );
 		}
 
 		return $settings;
 	}
 
-	/**
-	 * Get single setting value.
-	 *
-	 * @param string $key Setting key.
-	 * @return mixed|null
-	 */
 	/**
 	 * Coerce loose user input to a boolean.
 	 *
@@ -91,15 +122,56 @@ class MDVRM_Settings {
 	}
 
 	/**
+	 * Convert a scalar input to a finite float.
+	 *
+	 * @param mixed $value   Raw value.
+	 * @param float $fallback Fallback value.
+	 * @return float Finite number.
+	 */
+	protected static function to_float( $value, float $fallback = 0.0 ): float {
+		if ( ! is_scalar( $value ) || is_bool( $value ) || ! is_numeric( $value ) ) {
+			return $fallback;
+		}
+		$number = (float) $value;
+		return is_finite( $number ) ? $number : $fallback;
+	}
+
+	/**
+	 * Convert a list input to flat scalar strings.
+	 *
+	 * @param mixed $value Raw list value.
+	 * @return string[] Flat list without nested values.
+	 */
+	protected static function scalar_list( $value ): array {
+		if ( ! is_array( $value ) ) {
+			$value = array( $value );
+		}
+
+		$list = array();
+		foreach ( $value as $item ) {
+			if ( ! is_scalar( $item ) || is_bool( $item ) ) {
+				continue;
+			}
+			$item = trim( (string) $item );
+			if ( '' !== $item ) {
+				$list[] = $item;
+			}
+		}
+
+		return $list;
+	}
+
+	/**
 	 * Get a single setting value.
 	 *
-	 * @param string $key Setting key.
+	 * @param string $key      Setting key.
+	 * @param mixed  $fallback Fallback when the key is missing.
 	 * @return mixed|null
 	 */
-	public function get( string $key ) {
+	public function get( string $key, $fallback = null ) {
 		$settings = $this->all();
 
-		return isset( $settings[ $key ] ) ? $settings[ $key ] : null;
+		return array_key_exists( $key, $settings ) ? $settings[ $key ] : $fallback;
 	}
 
 	/**
@@ -112,22 +184,24 @@ class MDVRM_Settings {
 		$settings = $this->all();
 
 		if ( isset( $data['limit'] ) ) {
-			$settings['limit'] = max( 1, intval( $data['limit'] ) );
+			$settings['limit'] = max( 1, (int) self::to_float( $data['limit'] ) );
 		}
 
 		if ( isset( $data['retention_days'] ) ) {
-			$settings['retention_days'] = max( 1, intval( $data['retention_days'] ) );
+			$settings['retention_days'] = max( 1, (int) self::to_float( $data['retention_days'] ) );
 		}
 
 		if ( isset( $data['sample_rate'] ) ) {
-			$rate                    = floatval( $data['sample_rate'] );
+			$rate                    = self::to_float( $data['sample_rate'] );
 			$settings['sample_rate'] = (float) max( 0, min( 1, $rate ) );
 		}
 
 		if ( isset( $data['excluded_roles'] ) ) {
-			$roles                      = is_array( $data['excluded_roles'] ) ? $data['excluded_roles'] : explode( ',', $data['excluded_roles'] );
-			$roles                      = array_map( 'sanitize_text_field', array_map( 'trim', $roles ) );
-			$settings['excluded_roles'] = array_filter( $roles );
+			$raw_roles                  = $data['excluded_roles'];
+			$roles                      = is_array( $raw_roles ) ? $raw_roles : ( is_scalar( $raw_roles ) && ! is_bool( $raw_roles ) ? explode( ',', (string) $raw_roles ) : array() );
+			$roles                      = self::scalar_list( $roles );
+			$roles                      = array_map( 'sanitize_text_field', $roles );
+			$settings['excluded_roles'] = array_values( array_unique( array_filter( $roles ) ) );
 		}
 
 		if ( isset( $data['trust_cf'] ) ) {
@@ -139,9 +213,11 @@ class MDVRM_Settings {
 		}
 
 		if ( isset( $data['trust_proxies'] ) ) {
-			$raw     = is_array( $data['trust_proxies'] ) ? $data['trust_proxies'] : preg_split( '/[\r\n,]+/', (string) $data['trust_proxies'] );
-			$proxies = array();
-			foreach ( $raw as $proxy ) {
+			$raw_value = $data['trust_proxies'];
+			$raw       = is_array( $raw_value ) ? $raw_value : ( is_scalar( $raw_value ) && ! is_bool( $raw_value ) ? preg_split( '/[\r\n,]+/', (string) $raw_value ) : array() );
+			$proxies   = array();
+			$raw_items = self::scalar_list( $raw );
+			foreach ( $raw_items as $proxy ) {
 				$proxy = trim( sanitize_text_field( $proxy ) );
 				if ( '' !== $proxy && ( filter_var( $proxy, FILTER_VALIDATE_IP ) || self::valid_cidr( $proxy ) ) ) {
 					$proxies[] = $proxy;
@@ -151,9 +227,11 @@ class MDVRM_Settings {
 		}
 
 		if ( isset( $data['blacklist'] ) ) {
-			$blacklist             = is_array( $data['blacklist'] ) ? $data['blacklist'] : explode( "\n", str_replace( "\r", '', $data['blacklist'] ) );
-			$blacklist             = array_map( 'sanitize_text_field', array_map( 'trim', $blacklist ) );
-			$settings['blacklist'] = array_filter( $blacklist );
+			$raw_blacklist         = $data['blacklist'];
+			$blacklist             = is_array( $raw_blacklist ) ? $raw_blacklist : ( is_scalar( $raw_blacklist ) && ! is_bool( $raw_blacklist ) ? explode( "\n", str_replace( "\r", '', (string) $raw_blacklist ) ) : array() );
+			$blacklist             = self::scalar_list( $blacklist );
+			$blacklist             = array_map( 'sanitize_text_field', $blacklist );
+			$settings['blacklist'] = array_values( array_unique( array_filter( $blacklist ) ) );
 		}
 
 		if ( isset( $data['report_schedule'] ) && in_array( $data['report_schedule'], array( 'daily', 'weekly' ), true ) ) {
@@ -161,19 +239,19 @@ class MDVRM_Settings {
 		}
 
 		if ( isset( $data['alert_ttfb_threshold'] ) ) {
-			$settings['alert_ttfb_threshold'] = max( 0, floatval( $data['alert_ttfb_threshold'] ) );
+			$settings['alert_ttfb_threshold'] = max( 0, self::to_float( $data['alert_ttfb_threshold'] ) );
 		}
 
 		if ( isset( $data['alert_consecutive'] ) ) {
-			$settings['alert_consecutive'] = max( 1, absint( $data['alert_consecutive'] ) );
+			$settings['alert_consecutive'] = max( 1, absint( self::to_float( $data['alert_consecutive'], 1 ) ) );
 		}
 
 		if ( isset( $data['alert_min_interval'] ) ) {
-			$settings['alert_min_interval'] = max( 300, absint( $data['alert_min_interval'] ) );
+			$settings['alert_min_interval'] = max( 300, absint( self::to_float( $data['alert_min_interval'], 300 ) ) );
 		}
 
 		if ( isset( $data['alert_recipient'] ) ) {
-			$email = sanitize_email( $data['alert_recipient'] );
+			$email = is_string( $data['alert_recipient'] ) ? sanitize_email( $data['alert_recipient'] ) : '';
 			if ( is_email( $email ) ) {
 				$settings['alert_recipient'] = $email;
 			}
@@ -211,7 +289,7 @@ class MDVRM_Settings {
 			return false;
 		}
 		if ( filter_var( $ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE ) ) {
-			$configured = $this->get( 'trust_proxies', array() );
+			$configured = $this->get( 'trust_proxies' );
 			foreach ( (array) $configured as $proxy ) {
 				if ( $ip === $proxy ) {
 					return true;

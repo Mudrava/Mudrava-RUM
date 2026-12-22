@@ -31,11 +31,11 @@ surfaces:
   link rather than a control hidden in a form.
 - Every string is translatable through the standard text domain.
 
+The report dialog traps keyboard focus, supports Escape, and returns focus to the trigger. Trend charts include screen-reader numeric tables.
+
 ## Known limitations
 
-- The Live Monitor log view refreshes on a timer; new rows appear without an
-  explicit live-region announcement.
-- Report charts (where present) pair each visual with a numeric table.
+1. The Live Monitor log view refreshes on a timer; new rows appear without an explicit live-region announcement of each row.
 
 ## Feedback
 

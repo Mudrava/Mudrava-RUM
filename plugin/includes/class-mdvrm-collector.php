@@ -51,9 +51,10 @@ class MDVRM_Collector {
 		}
 
 		$handle = 'mdvrm-collector';
-		$src    = 'assets/js/mdvrm-collector.min.js';
+		$debug  = defined( 'WP_SCRIPT_DEBUG' ) && WP_SCRIPT_DEBUG;
+		$src    = $debug ? 'assets/js/mdvrm-collector.js' : 'assets/js/mdvrm-collector.min.js';
 		if ( ! file_exists( MDVRM_PLUGIN_DIR . $src ) ) {
-			$src = 'assets/js/mdvrm-collector.js';
+			$src = $debug ? 'assets/js/mdvrm-collector.min.js' : 'assets/js/mdvrm-collector.js';
 		}
 
 		wp_register_script(

@@ -115,6 +115,7 @@ function mdvrm_reset() {
 	}
 	delete_option( 'mdvrm_settings' );
 	delete_option( 'mdvrm_ttfb_streak' );
+	delete_option( 'mdvrm_alert_lock' );
 	delete_option( 'mdvrm_last_alert_ts' );
 	delete_option( 'mdvrm_last_report_ts' );
 	delete_option( 'mdvrm_version' );

@@ -15,6 +15,17 @@ if ( ! defined( 'ABSPATH' ) ) {
 class MDVRM_DB {
 
 	/**
+	 * Return the log table for the current blog.
+	 *
+	 * @return string Current blog table name.
+	 */
+	public static function table(): string {
+		global $wpdb;
+
+		return $wpdb->prefix . 'mdvrm_logs';
+	}
+
+	/**
 	 * Allowed device values.
 	 *
 	 * @var string[]
@@ -39,6 +50,16 @@ class MDVRM_DB {
 	const DELETE_BATCH = 1000;
 
 	/**
+	 * Maximum rows read in one trend query batch.
+	 */
+	const TREND_BATCH = 1000;
+
+	/**
+	 * Maximum load values retained in memory before SQL percentile fallback.
+	 */
+	const TREND_MEMORY_LIMIT = 10000;
+
+	/**
 	 * Create or update plugin table.
 	 */
 	public static function create_table(): void {
@@ -47,7 +68,7 @@ class MDVRM_DB {
 		require_once ABSPATH . 'wp-admin/includes/upgrade.php';
 
 		$charset_collate = $wpdb->get_charset_collate();
-		$table           = MDVRM_TABLE;
+		$table           = self::table();
 
 		$sql = "CREATE TABLE {$table} (
 			id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
@@ -94,11 +115,18 @@ class MDVRM_DB {
 		 *
 		 * @param array $row Sanitized row data.
 		 */
-		$row = apply_filters( 'mdvrm_before_insert', $row );
+		$filtered = apply_filters( 'mdvrm_before_insert', $row );
+		if ( is_array( $filtered ) ) {
+			$row = $filtered;
+		}
+
+		// A filter can change the shape of the row. Normalize it again before
+		// passing the values to the fixed list of database formats.
+		$row = self::sanitize_row( $row );
 
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery
 		$wpdb->insert(
-			MDVRM_TABLE,
+			self::table(),
 			$row,
 			array(
 				'%s', // event_time.
@@ -142,15 +170,47 @@ class MDVRM_DB {
 	 * @param int $limit Maximum number of rows.
 	 */
 	public static function enforce_limit( int $limit ): void {
-		global $wpdb;
-
 		$limit = absint( $limit );
 		if ( $limit < 1 ) {
 			return;
 		}
 
+		$affected = self::enforce_limit_atomic( $limit );
+		if ( false === $affected ) {
+			self::enforce_limit_batched( $limit );
+			return;
+		}
+		if ( $affected > 0 ) {
+			self::bump_stats_cache();
+		}
+	}
+
+	/**
+	 * Keep the newest rows with one atomic statement.
+	 *
+	 * @param int $limit Maximum number of rows.
+	 * @return int|false Affected rows or false on database error.
+	 */
+	protected static function enforce_limit_atomic( int $limit ) {
+		global $wpdb;
+
+		$sql = 'DELETE FROM %i WHERE id NOT IN (SELECT id FROM (SELECT id FROM %i ORDER BY event_time DESC, id DESC LIMIT %d) AS mdvrm_keep)';
+		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Table names and limit are prepared.
+		$prepared = $wpdb->prepare( $sql, self::table(), self::table(), $limit );
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
+		return $wpdb->query( $prepared );
+	}
+
+	/**
+	 * Fallback batched FIFO cleanup for database errors.
+	 *
+	 * @param int $limit Maximum number of rows.
+	 */
+	protected static function enforce_limit_batched( int $limit ): void {
+		global $wpdb;
+
 		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-		$total = (int) $wpdb->get_var( 'SELECT COUNT(*) FROM ' . MDVRM_TABLE );
+		$total = (int) $wpdb->get_var( 'SELECT COUNT(*) FROM ' . self::table() );
 		if ( $total <= $limit ) {
 			return;
 		}
@@ -162,8 +222,8 @@ class MDVRM_DB {
 			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 			$affected = $wpdb->query(
 				$wpdb->prepare(
-					// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter -- Table name is a plugin constant, safe to inline.
-					'DELETE FROM ' . MDVRM_TABLE . ' ORDER BY event_time ASC, id ASC LIMIT %d',
+					// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter -- Table name comes from the current blog prefix, safe to inline.
+					'DELETE FROM ' . self::table() . ' ORDER BY event_time ASC, id ASC LIMIT %d',
 					$batch
 				)
 			);
@@ -194,8 +254,8 @@ class MDVRM_DB {
 			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 			$affected = $wpdb->query(
 				$wpdb->prepare(
-					// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter -- Table name is a plugin constant, safe to inline.
-					'DELETE FROM ' . MDVRM_TABLE . ' WHERE event_time < %s ORDER BY event_time ASC, id ASC LIMIT %d',
+					// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter -- Table name comes from the current blog prefix, safe to inline.
+					'DELETE FROM ' . self::table() . ' WHERE event_time < %s ORDER BY event_time ASC, id ASC LIMIT %d',
 					array( $cutoff, self::DELETE_BATCH )
 				)
 			);
@@ -231,7 +291,7 @@ class MDVRM_DB {
 	protected static function build_cache_key( string $prefix, array $args ): string {
 		$args = array_intersect_key(
 			$args,
-			array_fill_keys( array( 'days', 'session_id', 'url', 'device', 'net' ), '' )
+			array_fill_keys( array( 'days', 'session_id', 'url', 'device', 'net', '_data_version', '_time_bucket', '_timezone', '_p75_method' ), '' )
 		);
 		ksort( $args );
 
@@ -245,6 +305,56 @@ class MDVRM_DB {
 	 */
 	protected static function cache_version(): int {
 		return (int) get_option( 'mdvrm_stats_cache_version', 0 );
+	}
+
+	/**
+	 * Return a cheap data fingerprint for aggregate cache keys.
+	 *
+	 * AUTO_INCREMENT makes MAX(id) change after every successful insert. This
+	 * avoids writing an option on every frontend event. Retention methods call
+	 * bump_stats_cache when rows are removed.
+	 *
+	 * @return string Fingerprint suitable for a cache key.
+	 */
+	protected static function data_version(): string {
+		global $wpdb;
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter -- Table name comes from the current blog prefix.
+		$max_id = $wpdb->get_var( 'SELECT MAX(id) FROM ' . self::table() );
+
+		return (string) (int) $max_id;
+	}
+
+	/**
+	 * Add time and timezone context to an aggregate cache key.
+	 *
+	 * @param array  $args         Query filters.
+	 * @param string $data_version Data fingerprint.
+	 * @return array Cache arguments.
+	 */
+	protected static function cache_args( array $args, string $data_version ): array {
+		$args['_data_version'] = $data_version;
+		$args['_timezone']     = wp_timezone_string();
+		if ( ! empty( $args['days'] ) ) {
+			$args['_time_bucket'] = gmdate( 'Y-m-d H:i', time() );
+		}
+
+		return $args;
+	}
+
+	/**
+	 * Resolve the P75 percentile method.
+	 *
+	 * @return string Percentile method key.
+	 */
+	protected static function p75_method(): string {
+		/**
+		 * Filter the P75 percentile method.
+		 *
+		 * @param string $method Percentile method. nearest-rank or legacy-floor.
+		 */
+		$method = apply_filters( 'mdvrm_p75_percentile_method', 'nearest-rank' );
+		return in_array( $method, array( 'nearest-rank', 'legacy-floor' ), true ) ? $method : 'nearest-rank';
 	}
 
 	/**
@@ -290,6 +400,23 @@ class MDVRM_DB {
 	}
 
 	/**
+	 * Prepare a query only when parameters are present.
+	 *
+	 * @param string $sql    SQL string.
+	 * @param array  $params Query parameters.
+	 * @return string Prepared SQL or original SQL without placeholders.
+	 */
+	protected static function prepare_query( string $sql, array $params ): string {
+		global $wpdb;
+
+		if ( ! $params ) {
+			return $sql;
+		}
+		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Callers build SQL from fixed fragments and prepared values.
+		return $wpdb->prepare( $sql, $params );
+	}
+
+	/**
 	 * Fetch logs with pagination and optional filters.
 	 *
 	 * @param array $args Query args.
@@ -311,12 +438,12 @@ class MDVRM_DB {
 
 		list( $where, $params ) = self::build_filters( $args );
 
-		$total_sql    = 'SELECT COUNT(*) FROM ' . MDVRM_TABLE . ' ' . $where;
+		$total_sql    = 'SELECT COUNT(*) FROM ' . self::table() . ' ' . $where;
 		$total_params = $params;
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
-		$total = (int) $wpdb->get_var( $wpdb->prepare( $total_sql, $total_params ) );
+		$total = (int) $wpdb->get_var( self::prepare_query( $total_sql, $total_params ) );
 
-		$data_sql    = 'SELECT id, event_time, url, server_time, ttfb, lcp, total_load, memory_peak, device, net, country, session_id, user_role FROM ' . MDVRM_TABLE . ' ' . $where . ' ORDER BY ' . $order_by . ' ' . $order . ' LIMIT %d OFFSET %d';
+		$data_sql    = 'SELECT id, event_time, url, server_time, ttfb, lcp, total_load, memory_peak, device, net, country, session_id, user_role FROM ' . self::table() . ' ' . $where . ' ORDER BY ' . $order_by . ' ' . $order . ' LIMIT %d OFFSET %d';
 		$data_params = array_merge( $params, array( $per_page, $offset ) );
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
 		$data = $wpdb->get_results( $wpdb->prepare( $data_sql, $data_params ), ARRAY_A );
@@ -336,9 +463,14 @@ class MDVRM_DB {
 	public static function get_stats( array $args ): array {
 		global $wpdb;
 
-		$cache_key = self::build_cache_key( 'stats', $args );
-		$version   = self::cache_version();
-		$cached    = get_transient( $cache_key );
+		$data_version = self::data_version();
+		$p75_method   = self::p75_method();
+		$cache_key    = self::build_cache_key(
+			'stats',
+			self::cache_args( array_merge( $args, array( '_p75_method' => $p75_method ) ), $data_version )
+		);
+		$version      = self::cache_version();
+		$cached       = get_transient( $cache_key );
 		if ( is_array( $cached ) && isset( $cached['version'], $cached['data'] ) && $cached['version'] === $version && is_array( $cached['data'] ) ) {
 			return $cached['data'];
 		}
@@ -353,7 +485,7 @@ class MDVRM_DB {
 			AVG(CASE WHEN lcp > 0 AND lcp <= %f THEN lcp ELSE NULL END) as avg_lcp,
 			AVG(CASE WHEN server_time > 0 AND server_time <= %f THEN server_time ELSE NULL END) as avg_server,
 			AVG(CASE WHEN total_load > 0 AND total_load <= %f THEN total_load ELSE NULL END) as avg_load
-			FROM ' . MDVRM_TABLE . ' ' . $where;
+			FROM ' . self::table() . ' ' . $where;
 		$sql_params = array_merge( array( $max, $max, $max, $max ), $params );
 
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
@@ -366,14 +498,19 @@ class MDVRM_DB {
 		if ( $count > 0 ) {
 			$p75_condition = 'lcp > 0 AND lcp <= %f';
 			$p75_where     = $where ? $where . ' AND ' . $p75_condition : 'WHERE ' . $p75_condition;
-			$p75_count_sql = 'SELECT COUNT(*) FROM ' . MDVRM_TABLE . ' ' . $p75_where;
+			$p75_count_sql = 'SELECT COUNT(*) FROM ' . self::table() . ' ' . $p75_where;
 			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
 			$p75_count = $wpdb->get_var( $wpdb->prepare( $p75_count_sql, array_merge( $params, array( $max ) ) ) );
 			$p75_count = $p75_count ? (int) $p75_count : 0;
 
 			if ( $p75_count > 0 ) {
-				$offset_p75 = (int) floor( $p75_count * 0.75 );
-				$p75_sql    = 'SELECT lcp FROM ' . MDVRM_TABLE . ' ' . $p75_where . ' ORDER BY lcp ASC LIMIT 1 OFFSET %d';
+				if ( 'legacy-floor' === $p75_method ) {
+					$offset_p75 = (int) floor( $p75_count * 0.75 );
+				} else {
+					$offset_p75 = (int) ceil( $p75_count * 0.75 ) - 1;
+				}
+				$offset_p75 = max( 0, min( $p75_count - 1, $offset_p75 ) );
+				$p75_sql    = 'SELECT lcp FROM ' . self::table() . ' ' . $p75_where . ' ORDER BY lcp ASC LIMIT 1 OFFSET %d';
 				$p75_params = array_merge( $params, array( $max, $offset_p75 ) );
 				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
 				$p75_lcp = $wpdb->get_var( $wpdb->prepare( $p75_sql, $p75_params ) );
@@ -394,7 +531,7 @@ class MDVRM_DB {
 			AVG(CASE WHEN lcp > 0 AND lcp <= %f THEN lcp ELSE NULL END) as avg_lcp,
 			AVG(CASE WHEN ttfb > 0 AND ttfb <= %f THEN ttfb ELSE NULL END) as avg_ttfb,
 			COUNT(*) as count
-			FROM ' . MDVRM_TABLE . ' ' . $where . ' GROUP BY MD5(url) HAVING count >= 2 ORDER BY avg_lcp DESC LIMIT 5';
+			FROM ' . self::table() . ' ' . $where . ' GROUP BY MD5(url) HAVING count >= 2 ORDER BY avg_lcp DESC LIMIT 5';
 		$slowest_lcp_params = array_merge( array( $max, $max ), $params );
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
 		$stats['slowest_lcp'] = $wpdb->get_results( $wpdb->prepare( $slowest_lcp_sql, $slowest_lcp_params ), ARRAY_A );
@@ -403,15 +540,15 @@ class MDVRM_DB {
 		$slowest_srv_sql    = 'SELECT MIN(url) AS url,
 			AVG(CASE WHEN server_time > 0 AND server_time <= %f THEN server_time ELSE NULL END) as avg_srv,
 			COUNT(*) as count
-			FROM ' . MDVRM_TABLE . ' ' . $where . ' GROUP BY MD5(url) HAVING count >= 2 ORDER BY avg_srv DESC LIMIT 5';
+			FROM ' . self::table() . ' ' . $where . ' GROUP BY MD5(url) HAVING count >= 2 ORDER BY avg_srv DESC LIMIT 5';
 		$slowest_srv_params = array_merge( array( $max ), $params );
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
 		$stats['slowest_srv'] = $wpdb->get_results( $wpdb->prepare( $slowest_srv_sql, $slowest_srv_params ), ARRAY_A );
 		$stats['slowest_srv'] = $stats['slowest_srv'] ? $stats['slowest_srv'] : array();
 
-		$device_sql = 'SELECT device, COUNT(*) as count FROM ' . MDVRM_TABLE . ' ' . $where . ' GROUP BY device ORDER BY count DESC';
+		$device_sql = 'SELECT device, COUNT(*) as count FROM ' . self::table() . ' ' . $where . ' GROUP BY device ORDER BY count DESC';
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
-		$stats['devices'] = $wpdb->get_results( $wpdb->prepare( $device_sql, $params ), ARRAY_A );
+		$stats['devices'] = $wpdb->get_results( self::prepare_query( $device_sql, $params ), ARRAY_A );
 		$stats['devices'] = $stats['devices'] ? $stats['devices'] : array();
 
 		set_transient(
@@ -435,60 +572,94 @@ class MDVRM_DB {
 	public static function get_trend( array $args ): array {
 		global $wpdb;
 
-		$cache_key = self::build_cache_key( 'trend', $args );
-		$version   = self::cache_version();
-		$cached    = get_transient( $cache_key );
+		$data_version = self::data_version();
+		$cache_key    = self::build_cache_key( 'trend', self::cache_args( $args, $data_version ) );
+		$version      = self::cache_version();
+		$cached       = get_transient( $cache_key );
 		if ( is_array( $cached ) && isset( $cached['version'], $cached['data'] ) && $cached['version'] === $version && is_array( $cached['data'] ) ) {
 			return $cached['data'];
 		}
 
 		list( $where, $params ) = self::build_filters( $args );
+		$where                  = $where ? $where . ' AND id <= %d' : 'WHERE id <= %d';
+		$params                 = array_merge( $params, array( (int) $data_version ) );
 
-		$sql         = 'SELECT event_time, ttfb, lcp, total_load FROM ' . MDVRM_TABLE . ' ' . $where . ' ORDER BY event_time DESC LIMIT %d';
-		$data_params = array_merge( $params, array( 10000 ) );
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
-		$raw = $wpdb->get_results( $wpdb->prepare( $sql, $data_params ), ARRAY_A );
+		$max             = self::MAX_SECONDS;
+		$buckets         = array();
+		$row_count       = 0;
+		$sql_percentiles = false;
+		$last_event_time = null;
+		$last_id         = 0;
 
-		if ( ! $raw ) {
-			return array();
-		}
-
-		$raw = array_reverse( $raw );
-
-		$max     = self::MAX_SECONDS;
-		$buckets = array();
-		foreach ( $raw as $row ) {
-			$day = self::local_day( $row['event_time'] );
-			if ( '' === $day ) {
-				continue;
+		while ( true ) {
+			$page_where  = $where;
+			$page_params = $params;
+			if ( null !== $last_event_time ) {
+				$keyset      = '(event_time < %s OR (event_time = %s AND id < %d))';
+				$page_where  = $where . ' AND ' . $keyset;
+				$page_params = array_merge( $params, array( $last_event_time, $last_event_time, $last_id ) );
 			}
 
-			if ( ! isset( $buckets[ $day ] ) ) {
-				$buckets[ $day ] = array(
-					'count'      => 0,
-					'ttfb_sum'   => 0.0,
-					'ttfb_count' => 0,
-					'lcp_sum'    => 0.0,
-					'lcp_count'  => 0,
-					'loads'      => array(),
-				);
+			$sql = 'SELECT id, event_time, ttfb, lcp, total_load FROM ' . self::table() . ' ' . $page_where . ' ORDER BY event_time DESC, id DESC LIMIT %d';
+			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Table name comes from the current blog prefix and all values are prepared.
+			$prepared_sql = $wpdb->prepare( $sql, array_merge( $page_params, array( self::TREND_BATCH ) ) );
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
+			$rows = $wpdb->get_results( $prepared_sql, ARRAY_A );
+			if ( ! is_array( $rows ) ) {
+				return array();
+			}
+			if ( ! $rows ) {
+				break;
 			}
 
-			$buckets[ $day ]['count'] += 1;
+			foreach ( $rows as $row ) {
+				++$row_count;
+				if ( $row_count > self::TREND_MEMORY_LIMIT && ! $sql_percentiles ) {
+					$sql_percentiles = true;
+					foreach ( $buckets as &$bucket ) {
+						$bucket['loads'] = array();
+					}
+					unset( $bucket );
+				}
+				$day = self::local_day( $row['event_time'] );
+				if ( '' === $day ) {
+					continue;
+				}
 
-			$ttfb = floatval( $row['ttfb'] );
-			if ( $ttfb > 0 && $ttfb <= $max ) {
-				$buckets[ $day ]['ttfb_sum']   += $ttfb;
-				$buckets[ $day ]['ttfb_count'] += 1;
+				if ( ! isset( $buckets[ $day ] ) ) {
+					$buckets[ $day ] = array(
+						'count'      => 0,
+						'ttfb_sum'   => 0.0,
+						'ttfb_count' => 0,
+						'lcp_sum'    => 0.0,
+						'lcp_count'  => 0,
+						'loads'      => array(),
+					);
+				}
+
+				$buckets[ $day ]['count'] += 1;
+
+				$ttfb = floatval( $row['ttfb'] );
+				if ( $ttfb > 0 && $ttfb <= $max ) {
+					$buckets[ $day ]['ttfb_sum']   += $ttfb;
+					$buckets[ $day ]['ttfb_count'] += 1;
+				}
+				$lcp = floatval( $row['lcp'] );
+				if ( $lcp > 0 && $lcp <= $max ) {
+					$buckets[ $day ]['lcp_sum']   += $lcp;
+					$buckets[ $day ]['lcp_count'] += 1;
+				}
+				$load = floatval( $row['total_load'] );
+				if ( $load > 0 && $load <= $max && ! $sql_percentiles ) {
+					$buckets[ $day ]['loads'][] = $load;
+				}
 			}
-			$lcp = floatval( $row['lcp'] );
-			if ( $lcp > 0 && $lcp <= $max ) {
-				$buckets[ $day ]['lcp_sum']   += $lcp;
-				$buckets[ $day ]['lcp_count'] += 1;
-			}
-			$load = floatval( $row['total_load'] );
-			if ( $load > 0 && $load <= $max ) {
-				$buckets[ $day ]['loads'][] = $load;
+
+			$last_row        = end( $rows );
+			$last_event_time = (string) $last_row['event_time'];
+			$last_id         = (int) $last_row['id'];
+			if ( count( $rows ) < self::TREND_BATCH ) {
+				break;
 			}
 		}
 
@@ -500,14 +671,20 @@ class MDVRM_DB {
 			if ( ! $count ) {
 				continue;
 			}
-			sort( $bucket['loads'] );
+			$p95_load = null;
+			if ( $bucket['loads'] ) {
+				sort( $bucket['loads'] );
+				$p95_load = self::percentile( $bucket['loads'], 0.95 );
+			} elseif ( $sql_percentiles ) {
+				$p95_load = self::trend_percentile_sql( $where, $params, $day );
+			}
 
 			$out[] = array(
 				'date'     => $day,
 				'count'    => $count,
 				'avg_ttfb' => $bucket['ttfb_count'] > 0 ? round( $bucket['ttfb_sum'] / $bucket['ttfb_count'], 3 ) : null,
 				'avg_lcp'  => $bucket['lcp_count'] > 0 ? round( $bucket['lcp_sum'] / $bucket['lcp_count'], 3 ) : null,
-				'p95_load' => $bucket['loads'] ? self::percentile( $bucket['loads'], 0.95 ) : null,
+				'p95_load' => $p95_load,
 			);
 		}
 
@@ -521,6 +698,56 @@ class MDVRM_DB {
 		);
 
 		return $out;
+	}
+
+	/**
+	 * Compute a trend percentile with bounded memory.
+	 *
+	 * @param string $where  Shared filters including the snapshot bound.
+	 * @param array  $params Filter parameters.
+	 * @param string $day    Site-local calendar day.
+	 * @return float|null Percentile value or null when no valid loads exist.
+	 */
+	protected static function trend_percentile_sql( string $where, array $params, string $day ): ?float {
+		global $wpdb;
+
+		try {
+			$timezone  = wp_timezone();
+			$start     = new DateTimeImmutable( $day . ' 00:00:00', $timezone );
+			$end       = $start->modify( '+1 day' );
+			$utc       = new DateTimeZone( 'UTC' );
+			$utc_start = $start->setTimezone( $utc )->format( 'Y-m-d H:i:s' );
+			$utc_end   = $end->setTimezone( $utc )->format( 'Y-m-d H:i:s' );
+		} catch ( Throwable $error ) {
+			return null;
+		}
+
+		$conditions   = 'event_time >= %s AND event_time < %s AND total_load > 0 AND total_load <= %f';
+		$day_where    = $where ? $where . ' AND ' . $conditions : 'WHERE ' . $conditions;
+		$range_params = array_merge( $params, array( $utc_start, $utc_end, self::MAX_SECONDS ) );
+
+		$count_sql = 'SELECT COUNT(*) FROM ' . self::table() . ' ' . $day_where;
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
+		$count = (int) $wpdb->get_var( $wpdb->prepare( $count_sql, $range_params ) );
+		if ( $count < 1 ) {
+			return null;
+		}
+
+		$position     = ( $count - 1 ) * 0.95;
+		$low          = (int) floor( $position );
+		$high         = (int) ceil( $position );
+		$limit        = $high - $low + 1;
+		$value_sql    = 'SELECT total_load FROM ' . self::table() . ' ' . $day_where . ' ORDER BY total_load ASC LIMIT %d OFFSET %d';
+		$value_params = array_merge( $range_params, array( $limit, $low ) );
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
+		$values = $wpdb->get_col( $wpdb->prepare( $value_sql, $value_params ) );
+		if ( ! is_array( $values ) || count( $values ) < $limit ) {
+			return null;
+		}
+
+		$low_value  = (float) $values[0];
+		$high_value = isset( $values[1] ) ? (float) $values[1] : $low_value;
+		return $low_value + ( $high_value - $low_value ) * ( $position - $low );
 	}
 
 	/**
@@ -636,38 +863,74 @@ class MDVRM_DB {
 	 * @return array
 	 */
 	protected static function sanitize_row( array $row ): array {
-		$clamp_metric = static function ( $value ) {
-			$value = floatval( $value );
-			if ( $value < 0 || $value > self::MAX_SECONDS ) {
+		$string = static function ( $value ): string {
+			if ( ! is_scalar( $value ) || is_bool( $value ) ) {
+				return '';
+			}
+
+			return (string) $value;
+		};
+
+		$clamp_metric = static function ( $value ) use ( $string ) {
+			$value = $string( $value );
+			if ( '' === $value || ! is_numeric( $value ) ) {
 				return 0.0;
 			}
+
+			$value = (float) $value;
+			if ( ! is_finite( $value ) || $value < 0 || $value > self::MAX_SECONDS ) {
+				return 0.0;
+			}
+
 			return round( $value, 4 );
 		};
 
-		$device  = isset( $row['device'] ) ? sanitize_text_field( $row['device'] ) : '';
-		$net     = isset( $row['net'] ) ? sanitize_text_field( $row['net'] ) : '';
-		$country = isset( $row['country'] ) ? strtoupper( sanitize_text_field( $row['country'] ) ) : '';
+		$device  = sanitize_text_field( $string( $row['device'] ?? '' ) );
+		$net     = sanitize_text_field( $string( $row['net'] ?? '' ) );
+		$country = strtoupper( sanitize_text_field( $string( $row['country'] ?? '' ) ) );
 
-		$url = isset( $row['url'] ) ? esc_url_raw( (string) $row['url'] ) : '';
+		$url = esc_url_raw( $string( $row['url'] ?? '' ) );
 		if ( ! preg_match( '#^https?://#i', $url ) ) {
 			$url = '';
 		}
 		$url = mb_substr( $url, 0, 2048 );
 
-		$event_time = isset( $row['event_time'] ) ? $row['event_time'] : '';
-		if ( ! preg_match( '/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/', (string) $event_time ) ) {
+		$event_time       = $string( $row['event_time'] ?? '' );
+		$valid_event_time = 1 === preg_match( '/^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})$/', $event_time, $parts );
+		if ( $valid_event_time ) {
+			$valid_event_time = checkdate( (int) $parts[2], (int) $parts[3], (int) $parts[1] )
+				&& (int) $parts[4] <= 23
+				&& (int) $parts[5] <= 59
+				&& (int) $parts[6] <= 59;
+		}
+		if ( ! $valid_event_time ) {
 			$event_time = gmdate( 'Y-m-d H:i:s' );
 		}
 
-		$session_id = isset( $row['session_id'] ) ? preg_replace( '/[^a-zA-Z0-9\-]/', '', (string) $row['session_id'] ) : '';
+		$session_id = preg_replace( '/[^a-zA-Z0-9\-]/', '', $string( $row['session_id'] ?? '' ) );
 		$session_id = mb_substr( $session_id, 0, 64 );
 
 		$meta = array();
-		if ( isset( $row['meta'] ) ) {
-			$meta = is_array( $row['meta'] ) ? $row['meta'] : array();
+		if ( isset( $row['meta'] ) && is_array( $row['meta'] ) ) {
+			$meta = $row['meta'];
+		} elseif ( isset( $row['meta'] ) && is_string( $row['meta'] ) ) {
+			$decoded = json_decode( $row['meta'], true );
+			$meta    = is_array( $decoded ) ? $decoded : array();
 		}
-		$meta = array_slice( $meta, 0, 10, true );
-		$meta = array_map( 'sanitize_text_field', $meta );
+		$meta         = array_slice( $meta, 0, 10, true );
+		$meta         = array_map(
+			static function ( $value ) use ( $string ) {
+				return sanitize_text_field( $string( $value ) );
+			},
+			$meta
+		);
+		$encoded_meta = wp_json_encode( (object) $meta );
+		if ( ! is_string( $encoded_meta ) ) {
+			$encoded_meta = '{}';
+		}
+
+		$memory_peak = $string( $row['memory_peak'] ?? '' );
+		$memory_peak = ( '' === $memory_peak || ! is_numeric( $memory_peak ) ) ? 0 : min( PHP_INT_MAX, absint( $memory_peak ) );
 
 		return array(
 			'event_time'  => $event_time,
@@ -676,13 +939,13 @@ class MDVRM_DB {
 			'ttfb'        => $clamp_metric( $row['ttfb'] ?? 0 ),
 			'lcp'         => $clamp_metric( $row['lcp'] ?? 0 ),
 			'total_load'  => $clamp_metric( $row['total_load'] ?? 0 ),
-			'memory_peak' => isset( $row['memory_peak'] ) ? min( PHP_INT_MAX, absint( $row['memory_peak'] ) ) : 0,
+			'memory_peak' => $memory_peak,
 			'device'      => in_array( $device, self::DEVICES, true ) ? $device : '',
 			'net'         => in_array( $net, self::NETWORKS, true ) ? $net : '',
 			'country'     => preg_match( '/^[A-Z]{2}$/', $country ) ? $country : '',
 			'session_id'  => $session_id,
-			'user_role'   => isset( $row['user_role'] ) ? mb_substr( sanitize_text_field( $row['user_role'] ), 0, 50 ) : '',
-			'meta'        => wp_json_encode( (object) $meta ),
+			'user_role'   => mb_substr( sanitize_text_field( $string( $row['user_role'] ?? '' ) ), 0, 50 ),
+			'meta'        => $encoded_meta,
 		);
 	}
 }

@@ -128,8 +128,24 @@ class MDVRM_Plugin {
 	 * Activation handler.
 	 */
 	public static function activate(): void {
-		MDVRM_DB::create_table();
-		update_option( 'mdvrm_version', MDVRM_VERSION );
+		global $wpdb;
+
+		if ( is_multisite() ) {
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared
+			$blog_ids = $wpdb->get_col( "SELECT blog_id FROM {$wpdb->blogs}" );
+			foreach ( $blog_ids as $blog_id ) {
+				switch_to_blog( (int) $blog_id );
+				try {
+					MDVRM_DB::create_table();
+					update_option( 'mdvrm_version', MDVRM_VERSION );
+				} finally {
+					restore_current_blog();
+				}
+			}
+		} else {
+			MDVRM_DB::create_table();
+			update_option( 'mdvrm_version', MDVRM_VERSION );
+		}
 
 		$instance = self::instance();
 		$instance->reports->register_cron();
@@ -234,10 +250,16 @@ class MDVRM_Plugin {
 		$path      = (string) wp_parse_url( $raw_uri, PHP_URL_PATH );
 		$blacklist = $settings['blacklist'];
 		foreach ( $blacklist as $prefix ) {
-			$prefix = rtrim( (string) $prefix, '/' );
+			$prefix = (string) $prefix;
 			if ( '' === $prefix ) {
 				continue;
 			}
+			$trimmed = rtrim( $prefix, '/' );
+			if ( '' === $trimmed ) {
+				$this->track_decision = false;
+				return false;
+			}
+			$prefix = $trimmed;
 			if ( $path === $prefix || 0 === strpos( $path, $prefix . '/' ) ) {
 				$this->track_decision = false;
 				return false;
@@ -268,8 +290,12 @@ class MDVRM_Plugin {
 	public function get_server_context(): array {
 		$server_time = $this->get_server_time();
 		$memory_peak = memory_get_peak_usage( true );
-		$country     = isset( $_SERVER['HTTP_CF_IPCOUNTRY'] ) ? strtoupper( sanitize_text_field( wp_unslash( $_SERVER['HTTP_CF_IPCOUNTRY'] ) ) ) : '';
+		$country     = '';
+		$remote      = isset( $_SERVER['REMOTE_ADDR'] ) ? sanitize_text_field( wp_unslash( $_SERVER['REMOTE_ADDR'] ) ) : '';
 
+		if ( 1 === (int) $this->settings->get( 'trust_cf' ) && $this->settings->is_trusted_proxy( $remote ) && isset( $_SERVER['HTTP_CF_IPCOUNTRY'] ) ) {
+			$country = strtoupper( sanitize_text_field( wp_unslash( $_SERVER['HTTP_CF_IPCOUNTRY'] ) ) );
+		}
 		if ( ! preg_match( '/^[A-Z]{2}$/', $country ) ) {
 			$country = '';
 		}

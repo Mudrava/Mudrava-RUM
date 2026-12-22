@@ -98,7 +98,7 @@ How it is held safe:
 - The token is `HMAC-SHA256( 'mdvrm_unsub|' + address, site secret )` truncated to 40 hex characters, 160 bits. It is derived, not stored, so there is no token table and nothing to expire.
 - The secret is generated once into a non-autoloaded option and is independent of core salts, so links already sitting in inboxes keep working after a salt rotation.
 - The address never appears in the URL. A token is matched against a short closed candidate list (configured recipient, admin email, previously opted-out addresses) with `hash_equals()`.
-- An opt-out is stored as `address => timestamp` in the `mdvrm_optouts` option, capped in size, and it stops both scheduled reports and TTFB alerts for that address only. Other recipients keep receiving emails.
+- An opt-out is stored as `address => timestamp` in the `mdvrm_optouts` option with an optional configurable size limit, and it stops both scheduled reports and TTFB alerts for that address only. Other recipients keep receiving emails.
 - Every message carries `List-Unsubscribe` and `List-Unsubscribe-Post: List-Unsubscribe=One-Click` (RFC 8058), so a compliant mail client offers its own unsubscribe button that posts for you.
 - Requests that look like link previews or scanners (`X-Purpose: preview`, `X-Moz: prefetch`, `Sec-Purpose: prefetch`) answer without changing any state. Method overrides are rejected, forged tokens are rate limited per peer address, the response page is `no-store` and `noindex`, and it never echoes an address back.
 - Settings shows an "Emails are paused" notice with a Resume reports button whenever the configured recipient has unsubscribed.
@@ -110,6 +110,11 @@ How it is held safe:
 add_filter( 'mdvrm_should_track_request', function ( $track, $settings ) {
     return $track;
 }, 10, 2 );
+
+// Choose the P75 percentile method. Use legacy-floor only for temporary compatibility.
+add_filter( 'mdvrm_p75_percentile_method', function () {
+    return 'legacy-floor';
+} );
 
 // Modify log data before insertion
 add_filter( 'mdvrm_before_insert', function ( $row ) {
@@ -131,7 +136,7 @@ add_filter( 'mdvrm_report_email_subject', function ( $subject, $recipient, $site
     return $subject;
 }, 10, 4 );
 
-add_filter( 'mdvrm_report_email_body', function ( $body, $recipient, $avg ) {
+add_filter( 'mdvrm_report_email_body', function ( $body, $recipient, $stats ) {
     return $body;
 }, 10, 3 );
 
@@ -144,6 +149,11 @@ add_filter( 'mdvrm_email_unsubscribe_line', function ( $footer, $link, $recipien
     return $footer;
 }, 10, 3 );
 
+// Opt out storage is unlimited by default. Use a positive value to enable eviction.
+add_filter( 'mdvrm_optout_max', function () {
+    return 50;
+} );
+
 // A recipient stopped the emails
 add_action( 'mdvrm_unsubscribed', function ( $email ) {
     // ...
@@ -155,7 +165,9 @@ add_action( 'mdvrm_resubscribed', function ( $email ) {
 } );
 
 // Action after plugin is fully loaded
-do_action( 'mdvrm_loaded', $plugin );
+add_action( 'mdvrm_loaded', function ( $plugin ) {
+    // ...
+} );
 ```
 
 ## Data Collected
@@ -171,7 +183,7 @@ do_action( 'mdvrm_loaded', $plugin );
 | `memory_peak` | PHP peak memory (bytes) |
 | `device` | `mobile` / `tablet` / `desktop` |
 | `net` | `4g` / `3g` / `2g` / `slow-2g` |
-| `country` | ISO code via CF-IPCountry header |
+| `country` | ISO code from CF-IPCountry only for a trusted Cloudflare proxy |
 | `user_role` | Non-unique role label for tracked logged-in visitors |
 | `session_id` | Random ID (sessionStorage, not a cookie) |
 
@@ -191,6 +203,18 @@ composer lint
 # Auto-fix coding standard issues
 composer lint:fix
 
+# Install JavaScript dependencies
+npm ci
+
+# Build minified assets
+npm run build:assets
+
+# Verify minified assets are synchronized
+npm run check:assets
+
+# Run JavaScript tests
+npm run test:js
+
 # Refresh the translation template
 php tools/make-pot.php
 ```
@@ -202,7 +226,7 @@ php tools/make-pot.php
 
 ```bash
 bash tests/bootstrap-stand.sh   # core install, plugin activation, Plugin Check, demo data
-bash tests/run.sh               # five integration suites run against the live stand
+bash tests/run.sh               # 21 integration suites run against the live stand
 ```
 
 - Site: `http://localhost:8490`, admin `stand` / `stand-local-dev`, bound to 127.0.0.1 only
@@ -210,6 +234,10 @@ bash tests/run.sh               # five integration suites run against the live s
   with its `List-Unsubscribe` headers and its unsubscribe link can be opened in a browser
 - One real report, with the link printed:
   `docker compose -f tests/docker-compose.stand.yml exec -T wp wp --allow-root eval-file /var/www/dev/tests/stand-mail-check.php`
+
+### Multisite stand
+
+`bash tests/run-multisite.sh` prepares an isolated two-blog multisite on `http://localhost:8492`, verifies per-blog table isolation and uninstall cleanup, and restores network activation afterward.
 
 ### WordPress.org Plugin Check
 

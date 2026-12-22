@@ -46,7 +46,7 @@ class MDVRM_Unsubscribe {
 	const TOKEN_LENGTH = 40;
 
 	/**
-	 * Tolerated forged-token attempts per client address per minute.
+	 * Tolerated forged-token attempts per client address per attempt window.
 	 *
 	 * A full allowance is far above what a real recipient can trigger by
 	 * clicking, so a throttled address only means someone next to it tried
@@ -147,11 +147,18 @@ class MDVRM_Unsubscribe {
 		}
 
 		$secret = bin2hex( random_bytes( 32 ) );
-		if ( ! add_option( self::SECRET_OPTION, $secret, '', 'no' ) ) {
-			update_option( self::SECRET_OPTION, $secret );
+		if ( add_option( self::SECRET_OPTION, $secret, '', 'no' ) ) {
+			return $secret;
 		}
 
-		return $secret;
+		$stored = get_option( self::SECRET_OPTION, '' );
+		if ( is_string( $stored ) && preg_match( '/^[a-f0-9]{64}$/', $stored ) ) {
+			return $stored;
+		}
+
+		update_option( self::SECRET_OPTION, $secret, 'no' );
+		$stored = get_option( self::SECRET_OPTION, '' );
+		return is_string( $stored ) && preg_match( '/^[a-f0-9]{64}$/', $stored ) ? $stored : $secret;
 	}
 
 	/**
@@ -182,19 +189,61 @@ class MDVRM_Unsubscribe {
 	}
 
 	/**
+	 * Resolve the maximum number of stored opt-outs.
+	 *
+	 * @return int Maximum entries, or zero for unlimited storage.
+	 */
+	protected static function max_optouts(): int {
+		/**
+		 * Filter the opt-out storage limit.
+		 *
+		 * @param int $max Maximum entries. Zero disables eviction and is the default.
+		 */
+		$max = (int) apply_filters( 'mdvrm_optout_max', 0 );
+		return max( 0, $max );
+	}
+
+	/**
 	 * Persist the opt-out map.
 	 *
 	 * @param array $map Address => timestamp.
+	 * @return bool Whether the map was persisted.
 	 */
-	protected function save_optouts( array $map ): void {
-		$map = array_slice( $map, -1 * self::MAX_OPTOUTS, null, true );
+	protected function save_optouts( array $map ): bool {
+		uasort(
+			$map,
+			static function ( $a, $b ) {
+				return (int) $a <=> (int) $b;
+			}
+		);
+		$max_optouts = self::max_optouts();
+		if ( $max_optouts > 0 ) {
+			$map = array_slice( $map, -1 * $max_optouts, null, true );
+		}
 		ksort( $map, SORT_STRING );
 
-		$this->optout_cache = $map;
-
 		if ( ! add_option( self::OPTOUT_OPTION, $map, '', 'no' ) ) {
-			update_option( self::OPTOUT_OPTION, $map );
+			update_option( self::OPTOUT_OPTION, $map, 'no' );
 		}
+
+		$stored = get_option( self::OPTOUT_OPTION, null );
+		if ( ! is_array( $stored ) ) {
+			return false;
+		}
+		$normalized = array();
+		foreach ( $stored as $email => $when ) {
+			if ( ! is_string( $email ) ) {
+				return false;
+			}
+			$normalized[ $email ] = absint( $when );
+		}
+		ksort( $normalized, SORT_STRING );
+		if ( $normalized !== $map ) {
+			return false;
+		}
+
+		$this->optout_cache = $map;
+		return true;
 	}
 
 	/**
@@ -230,7 +279,9 @@ class MDVRM_Unsubscribe {
 		}
 
 		$map[ $normalized ] = time();
-		$this->save_optouts( $map );
+		if ( ! $this->save_optouts( $map ) ) {
+			return false;
+		}
 
 		/**
 		 * Fires after an address stops receiving Mudrava RUM emails.
@@ -260,7 +311,9 @@ class MDVRM_Unsubscribe {
 		}
 
 		unset( $map[ $normalized ] );
-		$this->save_optouts( $map );
+		if ( ! $this->save_optouts( $map ) ) {
+			return false;
+		}
 
 		/**
 		 * Fires after an address starts receiving Mudrava RUM emails again.
@@ -353,14 +406,25 @@ class MDVRM_Unsubscribe {
 		}
 
 		$already = $this->is_opted_out( $email );
+		$changed = false;
 		if ( ! $already ) {
-			$this->opt_out( $email );
+			$changed = $this->opt_out( $email );
+			if ( ! $changed && ! $this->is_opted_out( $email ) ) {
+				return $this->outcome(
+					$email,
+					500,
+					false,
+					__( 'Storage error', 'mudrava-rum' ),
+					__( 'No changes were made. Open the link exactly as it appears in the email, or ask a site administrator to change the report recipient in the plugin settings.', 'mudrava-rum' )
+				);
+			}
+			$already = ! $changed && $this->is_opted_out( $email );
 		}
 
 		return $this->outcome(
 			$email,
 			200,
-			! $already,
+			$changed,
 			$already
 				? __( 'You are already unsubscribed.', 'mudrava-rum' )
 				: __( 'You have been unsubscribed.', 'mudrava-rum' ),
@@ -418,10 +482,13 @@ class MDVRM_Unsubscribe {
 	/**
 	 * Whether the request looks like an automated link preview rather than a click.
 	 *
+	 * @param array|null $server Optional server values for deterministic tests.
 	 * @return bool
 	 */
-	protected function is_human_navigation(): bool {
-		$server = filter_input_array( INPUT_SERVER );
+	protected function is_human_navigation( ?array $server = null ): bool {
+		if ( null === $server ) {
+			$server = filter_input_array( INPUT_SERVER );
+		}
 		if ( ! is_array( $server ) ) {
 			return true;
 		}
@@ -434,6 +501,15 @@ class MDVRM_Unsubscribe {
 			if ( false !== strpos( $value, 'preview' ) || ( false !== strpos( $value, 'prefetch' ) && false === strpos( $value, 'navigate' ) ) ) {
 				return false;
 			}
+		}
+
+		$destination = isset( $server['HTTP_SEC_FETCH_DEST'] ) ? strtolower( (string) $server['HTTP_SEC_FETCH_DEST'] ) : '';
+		if ( in_array( $destination, array( 'empty', 'image', 'script', 'style', 'worker', 'manifest' ), true ) ) {
+			return false;
+		}
+		$mode = isset( $server['HTTP_SEC_FETCH_MODE'] ) ? strtolower( (string) $server['HTTP_SEC_FETCH_MODE'] ) : '';
+		if ( '' !== $mode && 'navigate' !== $mode ) {
+			return false;
 		}
 
 		return true;
@@ -450,7 +526,7 @@ class MDVRM_Unsubscribe {
 			return '';
 		}
 
-		return MDVRM_REST::rate_limit_key( 'unsub:' . $ip );
+		return 'mdvrm_rl_' . hash_hmac( 'sha256', 'unsub:' . $ip, wp_salt( 'auth' ) );
 	}
 
 	/**
@@ -479,8 +555,7 @@ class MDVRM_Unsubscribe {
 			return;
 		}
 
-		$count = absint( get_transient( $key ) ) + 1;
-		set_transient( $key, $count, self::ATTEMPT_WINDOW );
+		MDVRM_REST::increment_rate_limit( $key, self::ATTEMPT_WINDOW );
 	}
 
 	/**
@@ -519,11 +594,13 @@ class MDVRM_Unsubscribe {
 
 		$recipient = $this->plugin->settings()->get( 'alert_recipient' );
 		$recipient = is_string( $recipient ) ? $recipient : '';
-		$this->opt_in( $recipient );
+		$changed   = $this->opt_in( $recipient );
+		$url       = admin_url( 'admin.php?page=mudrava-rum-settings' );
+		if ( $changed ) {
+			$url = add_query_arg( 'mdvrm_resubscribed', '1', $url );
+		}
 
-		wp_safe_redirect(
-			add_query_arg( 'mdvrm_resubscribed', '1', admin_url( 'admin.php?page=mudrava-rum-settings' ) )
-		);
+		wp_safe_redirect( $url );
 		exit;
 	}
 
@@ -535,11 +612,16 @@ class MDVRM_Unsubscribe {
 	 * @param string $message Paragraph.
 	 */
 	protected function render( int $status, string $title, string $message ): void {
+		$charset = get_bloginfo( 'charset' );
+		if ( ! is_string( $charset ) || ! preg_match( '/^[a-zA-Z0-9._-]+$/', $charset ) ) {
+			$charset = 'UTF-8';
+		}
+
 		if ( ! headers_sent() ) {
 			status_header( $status );
 			nocache_headers();
 			header( 'X-Robots-Tag: noindex, nofollow' );
-			header( 'Content-Type: text/html; charset=' . get_option( 'blog_charset' ) );
+			header( 'Content-Type: text/html; charset=' . $charset );
 		}
 
 		$site = get_bloginfo( 'name' );
@@ -548,7 +630,7 @@ class MDVRM_Unsubscribe {
 		echo '<!DOCTYPE html>' . "\n";
 		echo '<html lang="' . esc_attr( $lang ? $lang : 'en-US' ) . '">' . "\n";
 		echo '<head>' . "\n";
-		echo '<meta charset="' . esc_attr( get_option( 'blog_charset' ) ) . '">' . "\n";
+		echo '<meta charset="' . esc_attr( $charset ) . '">' . "\n";
 		echo '<meta name="viewport" content="width=device-width, initial-scale=1">' . "\n";
 		echo '<meta name="robots" content="noindex, nofollow">' . "\n";
 		echo '<title>' . esc_html( $title ) . '</title>' . "\n";

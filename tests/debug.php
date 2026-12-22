@@ -13,7 +13,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 require_once __DIR__ . '/helpers.php';
 
-if ( ! function_exists( 'mdvrm_get_settings' ) ) {
+if ( ! class_exists( 'MDVRM_Plugin' ) ) {
 	echo "PLUGIN NOT ACTIVE\n";
 	exit( 1 );
 }
@@ -65,6 +65,7 @@ WP_CLI::line( 'guest track=' . var_export( $plugin->should_track_request(), true
 wp_scripts( null, true );
 $plugin->settings()->update( array( 'excluded_roles' => array( 'administrator' ) ) );
 wp_set_current_user( 1 );
+$plugin->reset_request_state();
 WP_CLI::line( 'admin track=' . var_export( $plugin->should_track_request(), true ) );
 WP_CLI::line( 'user roles=' . wp_json_encode( wp_get_current_user()->roles ) );
 do_action( 'wp_enqueue_scripts' );

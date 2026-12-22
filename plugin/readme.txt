@@ -3,7 +3,7 @@ Contributors: mudrava
 Tags: monitoring, performance, rum, lcp, ttfb
 Requires at least: 6.2
 Tested up to: 7.2
-Stable tag: 1.1.1
+Stable tag: 1.2.0
 Requires PHP: 7.4
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -58,7 +58,7 @@ TTFB (Time to First Byte), LCP (Largest Contentful Paint), server generation tim
 
 = Does it require Cloudflare? =
 
-No. Country detection uses the Cloudflare CF-IPCountry header if available, but the plugin works without it. The country field will simply be empty.
+No. Country detection uses CF-IPCountry only when Cloudflare trust is enabled and the direct peer is a trusted proxy. Otherwise the country field is empty.
 
 = Can I control how much data is collected? =
 
@@ -110,6 +110,14 @@ Reports and alerts go to one configured address. If that recipient uses the unsu
 
 == Changelog ==
 
+= 1.2.0 =
+* Security: ingestion body limits now run before JSON parsing, URL schemes and memory types are validated, rate counters are atomic, and Cloudflare country headers require a trusted proxy.
+* Added: multisite table isolation, network activation cleanup, configurable opt out storage limits, Fetch Metadata preview protection, and accessible admin controls.
+* Changed: P75 LCP uses nearest-rank by default. The legacy-floor method remains available through mdvrm_p75_percentile_method.
+* Changed: opt out storage is unlimited by default. Set mdvrm_optout_max to a positive value to enable eviction.
+* Fixed: aggregate cache invalidation, large trend aggregation, FIFO retention, alert delivery failures, collector timing and delivery, CSV export, and minified asset synchronization.
+* Tested: 21 integration suites on WordPress 7.2 with PHP 8.3, two-blog multisite uninstall and activation, 16 JavaScript tests, Plugin Check, and real browser flows.
+
 = 1.1.1 =
 * Tested: verified full compatibility with WordPress 7.2. The five integration suites pass on a live 7.2 site with a clean debug log. No functional changes.
 
@@ -160,6 +168,9 @@ Reports and alerts go to one configured address. If that recipient uses the unsu
 * REST API endpoints for data collection and retrieval
 
 == Upgrade Notice ==
+
+= 1.2.0 =
+P75 uses nearest-rank by default. Use mdvrm_p75_percentile_method=legacy-floor for the old calculation. Cloudflare country metrics require Cloudflare trust and trusted proxies. Opt out storage is unlimited by default; set mdvrm_optout_max for a cap.
 
 = 1.1.0 =
 Every report and alert email now carries a working one-click unsubscribe link, and the settings page shows when the configured recipient has stopped receiving emails. No schema change.

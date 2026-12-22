@@ -210,11 +210,17 @@ mdvrm_assert( 'throttling does not unsubscribe anyone', ! $unsub->is_opted_out( 
 $out = $unsub->process_unsubscribe( MDVRM_Unsubscribe::token( 'second-recipient@example.com' ), true, '198.51.100.78' );
 mdvrm_assert( 'throttle is scoped to one client address', 200 === $out['status'] );
 
-// --- Opt-out storage stays bounded.
+// --- Optional opt-out storage cap.
+$cap = function () {
+	return MDVRM_Unsubscribe::MAX_OPTOUTS;
+};
+add_filter( 'mdvrm_optout_max', $cap );
 for ( $i = 1; $i <= MDVRM_Unsubscribe::MAX_OPTOUTS + 15; $i++ ) {
 	$unsub->opt_out( 'bulk' . $i . '@example.com' );
 }
-mdvrm_assert( 'opt-out map is capped', count( $unsub->optouts() ) <= MDVRM_Unsubscribe::MAX_OPTOUTS );
+mdvrm_assert( 'configured opt-out map is capped', count( $unsub->optouts() ) <= MDVRM_Unsubscribe::MAX_OPTOUTS );
+remove_filter( 'mdvrm_optout_max', $cap );
+$unsub->opt_out( $recipient );
 $stored = get_option( 'mdvrm_optouts', array() );
 mdvrm_assert( 'stored opt-outs are valid addresses', is_array( $stored ) && '' === mdvrm_bad_optout_keys( $stored ) );
 

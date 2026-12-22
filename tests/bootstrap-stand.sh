@@ -70,7 +70,10 @@ wp option update blogdescription "Mudrava RUM integration stand" >/dev/null
 wp user create editor stand-editor@mudrava.local --role=editor --first_name=Stand --last_name=Editor --porcelain >/dev/null 2>&1 || true
 
 echo "==> Seeding demo traffic"
-wp eval-file /var/www/dev/tests/seed.php >/dev/null 2>&1 || true
+if ! wp eval-file /var/www/dev/tests/seed.php >/dev/null 2>&1; then
+	echo "Seed failed"
+	exit 1
+fi
 
 echo "==> Smoke"
 curl -fsS -o /dev/null -w 'site %{http_code}\n' "$STAND_URL/"

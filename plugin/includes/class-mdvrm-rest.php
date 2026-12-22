@@ -48,6 +48,7 @@ class MDVRM_REST {
 	 */
 	public function hook(): void {
 		add_action( 'rest_api_init', array( $this, 'register_routes' ) );
+		add_filter( 'rest_pre_dispatch', array( $this, 'guard_ingest_request' ), 10, 3 );
 	}
 
 	/**
@@ -171,6 +172,33 @@ class MDVRM_REST {
 	}
 
 	/**
+	 * Reject an oversized ingestion body before REST parses JSON parameters.
+	 *
+	 * @param mixed           $result  Pre dispatch result.
+	 * @param WP_REST_Server  $server  REST server.
+	 * @param WP_REST_Request $request Request object.
+	 * @return mixed Original result or an error response.
+	 */
+	public function guard_ingest_request( $result, $server, $request ) { // phpcs:ignore Generic.CodeAnalysis.UnusedFunctionParameter.Found -- Required by the filter signature.
+		if ( null !== $result || ! $request instanceof WP_REST_Request || 'POST' !== $request->get_method() || '/' . self::NS . '/collect' !== $request->get_route() ) {
+			return $result;
+		}
+
+		$body_size             = strlen( (string) $request->get_body() );
+		$content_length        = $request->get_header( 'content_length' );
+		$server_content_length = isset( $_SERVER['CONTENT_LENGTH'] ) ? sanitize_text_field( wp_unslash( $_SERVER['CONTENT_LENGTH'] ) ) : '';
+		if ( ! is_numeric( $content_length ) && is_numeric( $server_content_length ) ) {
+			$content_length = $server_content_length;
+		}
+
+		if ( $body_size > self::MAX_BODY_SIZE || ( is_numeric( $content_length ) && (int) $content_length > self::MAX_BODY_SIZE ) ) {
+			return new WP_Error( 'mdvrm_too_large', __( 'Payload too large', 'mudrava-rum' ), array( 'status' => 413 ) );
+		}
+
+		return $result;
+	}
+
+	/**
 	 * Nonce verification for public collector.
 	 *
 	 * Uses header 'X-MDVRM-Nonce' or the mdvrm_token field of the JSON body
@@ -198,35 +226,8 @@ class MDVRM_REST {
 		}
 
 		if ( 0 === get_current_user_id() && isset( $_COOKIE[ LOGGED_IN_COOKIE ] ) ) {
-			// Restoring the logged-in user must not let an invalid cookie
-			// trigger core password-reset/logout side effects.
-			$failed_hook = isset( $GLOBALS['wp_filter']['wp_login_failed'] ) ? $GLOBALS['wp_filter']['wp_login_failed'] : null;
-			$auth_hook   = isset( $GLOBALS['wp_filter']['authenticate'] ) ? $GLOBALS['wp_filter']['authenticate'] : null;
-			// phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Temporarily detach core hooks.
-			$GLOBALS['wp_filter']['wp_login_failed'] = new WP_Hook();
-			// phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Temporarily detach core hooks.
-			$GLOBALS['wp_filter']['authenticate'] = new WP_Hook();
-
-			$cookie_user_id = false;
-			try {
-				$raw_cookie     = isset( $_COOKIE[ LOGGED_IN_COOKIE ] ) ? sanitize_text_field( wp_unslash( $_COOKIE[ LOGGED_IN_COOKIE ] ) ) : '';
-				$cookie_user_id = wp_validate_auth_cookie( $raw_cookie, 'logged_in' );
-			} finally {
-				if ( null === $failed_hook ) {
-					// phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Restore core hooks.
-					unset( $GLOBALS['wp_filter']['wp_login_failed'] );
-				} else {
-					// phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Restore core hooks.
-					$GLOBALS['wp_filter']['wp_login_failed'] = $failed_hook;
-				}
-				if ( null === $auth_hook ) {
-					// phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Restore core hooks.
-					unset( $GLOBALS['wp_filter']['authenticate'] );
-				} else {
-					// phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Restore core hooks.
-					$GLOBALS['wp_filter']['authenticate'] = $auth_hook;
-				}
-			}
+			$raw_cookie     = sanitize_text_field( wp_unslash( $_COOKIE[ LOGGED_IN_COOKIE ] ) );
+			$cookie_user_id = wp_validate_auth_cookie( $raw_cookie, 'logged_in' );
 			if ( $cookie_user_id ) {
 				wp_set_current_user( $cookie_user_id );
 			}
@@ -291,14 +292,12 @@ class MDVRM_REST {
 		$identity = $ip ? $ip : ( $scope ? 'sess:' . $scope : 'unknown' );
 		$key      = self::rate_limit_key( $identity );
 		$count    = (int) get_transient( $key );
-
 		if ( $count >= self::RATE_LIMIT ) {
 			return true;
 		}
 
-		set_transient( $key, $count + 1, 2 * MINUTE_IN_SECONDS );
-
-		return false;
+		$count = self::increment_rate_limit( $key, 2 * MINUTE_IN_SECONDS );
+		return $count > self::RATE_LIMIT;
 	}
 
 	/**
@@ -352,7 +351,7 @@ class MDVRM_REST {
 			'ttfb'        => $metrics['ttfb'],
 			'lcp'         => $metrics['lcp'],
 			'total_load'  => $metrics['total_load'],
-			'memory_peak' => min( self::MAX_MEMORY_BYTES, isset( $payload['memory_peak'] ) ? absint( $payload['memory_peak'] ) : 0 ),
+			'memory_peak' => $this->read_memory( $payload ),
 			'device'      => $this->read_device( $payload ),
 			'net'         => $this->read_network( $payload ),
 			'country'     => $this->read_country( $payload ),
@@ -392,6 +391,20 @@ class MDVRM_REST {
 		}
 
 		return $value;
+	}
+
+	/**
+	 * Read a bounded memory value from payload.
+	 *
+	 * @param array $payload Payload.
+	 * @return int Memory bytes or zero for malformed input.
+	 */
+	protected function read_memory( array $payload ): int {
+		if ( ! isset( $payload['memory_peak'] ) || ! is_scalar( $payload['memory_peak'] ) || is_bool( $payload['memory_peak'] ) || ! is_numeric( $payload['memory_peak'] ) ) {
+			return 0;
+		}
+
+		return min( self::MAX_MEMORY_BYTES, absint( $payload['memory_peak'] ) );
 	}
 
 	/**
@@ -456,18 +469,39 @@ class MDVRM_REST {
 		if ( '' === $url ) {
 			return '';
 		}
-		$parts = wp_parse_url( $url );
-		if ( ! $parts || empty( $parts['host'] ) ) {
+
+		try {
+			$parts = wp_parse_url( $url );
+		} catch ( Throwable $error ) {
 			return '';
 		}
-		$scheme = isset( $parts['scheme'] ) ? $parts['scheme'] : 'https';
-		$host   = $parts['host'];
-		if ( ! empty( $parts['port'] ) ) {
-			$host .= ':' . $parts['port'];
+		if ( ! is_array( $parts ) || empty( $parts['host'] ) || ! is_string( $parts['host'] ) ) {
+			return '';
 		}
-		$path = isset( $parts['path'] ) ? $parts['path'] : '/';
 
-		return $scheme . '://' . $host . $path;
+		$scheme = isset( $parts['scheme'] ) ? strtolower( (string) $parts['scheme'] ) : 'https';
+		if ( ! in_array( $scheme, array( 'http', 'https' ), true ) ) {
+			return '';
+		}
+
+		$host = $parts['host'];
+		if ( preg_match( '/[\x00-\x20\x7f]/', $host ) ) {
+			return '';
+		}
+		if ( isset( $parts['port'] ) ) {
+			$port = $parts['port'];
+			if ( ! is_numeric( $port ) ) {
+				return '';
+			}
+			$port = (int) $port;
+			if ( $port < 1 || $port > 65535 ) {
+				return '';
+			}
+			$host .= ':' . $port;
+		}
+		$path = isset( $parts['path'] ) && is_string( $parts['path'] ) ? $parts['path'] : '/';
+
+		return esc_url_raw( $scheme . '://' . $host . $path );
 	}
 
 	/**
@@ -537,6 +571,62 @@ class MDVRM_REST {
 	 */
 	public static function rate_limit_key( string $identity ): string {
 		return 'mdvrm_rl_' . hash_hmac( 'sha256', $identity . ':' . gmdate( 'YmdHi' ), wp_salt( 'auth' ) );
+	}
+
+	/**
+	 * Atomically increment a transient counter.
+	 *
+	 * @param string $key Transient key.
+	 * @param int    $ttl Lifetime in seconds.
+	 * @return int Current counter value.
+	 */
+	public static function increment_rate_limit( string $key, int $ttl ): int {
+		global $wpdb;
+
+		$ttl            = max( 1, $ttl );
+		$option         = '_transient_' . $key;
+		$timeout_option = '_transient_timeout_' . $key;
+		$expires        = time() + $ttl;
+		$counter_sql    = 'INSERT INTO %i (option_name, option_value, autoload) VALUES (%s, 1, %s) ON DUPLICATE KEY UPDATE option_value = option_value + 1';
+		$timeout_sql    = 'INSERT INTO %i (option_name, option_value, autoload) VALUES (%s, %s, %s) ON DUPLICATE KEY UPDATE option_value = %s';
+		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Table name and all values are prepared.
+		$counter_prepared = $wpdb->prepare( $counter_sql, $wpdb->options, $option, 'no' );
+		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Table name and all values are prepared.
+		$timeout_prepared = $wpdb->prepare( $timeout_sql, $wpdb->options, $timeout_option, (string) $expires, 'no', (string) $expires );
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
+		$counter_result = $wpdb->query( $counter_prepared );
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
+		$timeout_result = $wpdb->query( $timeout_prepared );
+		self::clear_rate_limit_cache( $key, $option, $timeout_option );
+
+		if ( false === $counter_result || false === $timeout_result ) {
+			$count = (int) get_transient( $key );
+			if ( false === $counter_result ) {
+				++$count;
+			}
+			set_transient( $key, max( 1, $count ), $ttl );
+			return max( 1, $count );
+		}
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
+		$count = (int) $wpdb->get_var( $wpdb->prepare( 'SELECT option_value FROM %i WHERE option_name = %s', $wpdb->options, $option ) );
+		return max( 1, $count );
+	}
+
+	/**
+	 * Clear all caches that can contain a rate limit counter.
+	 *
+	 * @param string $key            Transient key.
+	 * @param string $option         Counter option name.
+	 * @param string $timeout_option Timeout option name.
+	 */
+	protected static function clear_rate_limit_cache( string $key, string $option, string $timeout_option ): void {
+		wp_cache_delete( $key, 'transient' );
+		wp_cache_delete( $key . '_timeout', 'transient' );
+		wp_cache_delete( $option, 'options' );
+		wp_cache_delete( $timeout_option, 'options' );
+		wp_cache_delete( 'notoptions', 'options' );
 	}
 
 	/**
